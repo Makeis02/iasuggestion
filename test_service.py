@@ -206,6 +206,16 @@ with TestClient(A.app) as c:
     r = caption(good)
     check("sans leviers ni charte : fonctionne comme avant", r["source"] == "groq" and r["levers"] == [], r)
 
+    # --- nombres écrits en lettres ---
+    r = caption(json.dumps({"headline": "200 € retirés", "caption": "Douze retraits confirmés.", "hashtags": []}), charter=charter)
+    check("nombre en lettres inventé rejeté (« douze »)", r["source"] == "fallback" and "lettres" in r["reason"], r)
+    r = caption(json.dumps({"headline": "200 € retirés", "caption": "Trois retraits confirmés cette semaine.", "hashtags": []}), charter=charter)
+    check("nombre en lettres présent dans les faits accepté (« trois »)", r["source"] == "groq", r)
+    r = caption(json.dumps({"headline": "200 € retirés", "caption": "Un jeu tout neuf, trois retraits, 100 pour cent vérifiés.", "hashtags": []}), charter=charter)
+    check("« tout neuf » et « pour cent » ne sont pas des nombres", "lettres" not in r["reason"], r["reason"])
+    r = caption(json.dumps({"headline": "200 € retirés", "caption": "Mille joueurs nous rejoignent.", "hashtags": []}), charter=charter)
+    check("« mille » inventé rejeté", r["source"] == "fallback", r)
+
     # --- tutoiement + une relance après rejet ---
     vous = json.dumps({"headline": "200 € retirés", "caption": "Découvrez 3 retraits confirmés et vos récompenses.", "hashtags": []})
     r = caption(vous, charter=charter)

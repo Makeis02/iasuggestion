@@ -2258,6 +2258,32 @@ def _clean_charter(raw) -> dict:
     }
 
 
+# Nombres écrits en lettres (fr + en) : sans ce contrôle, « douze retraits » passerait à côté de la vérification des chiffres.
+# « un/une » (article) et « one » ne sont pas contrôlés ; « pour cent » et « tout neuf » sont ignorés.
+_NUMBER_WORDS = {
+    "deux": 2, "trois": 3, "quatre": 4, "cinq": 5, "six": 6, "sept": 7, "huit": 8, "neuf": 9, "dix": 10, "onze": 11, "douze": 12,
+    "treize": 13, "quatorze": 14, "quinze": 15, "seize": 16, "vingt": 20, "trente": 30, "quarante": 40, "cinquante": 50,
+    "soixante": 60, "cent": 100, "mille": 1000, "million": 1000000, "millions": 1000000,
+    "two": 2, "three": 3, "four": 4, "five": 5, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "hundred": 100, "thousand": 1000,
+}
+_NUMBER_WORD_RE = re.compile(r"\b(" + "|".join(sorted((re.escape(w) for w in _NUMBER_WORDS), key=len, reverse=True)) + r")\b", re.IGNORECASE)
+
+
+def _spelled_numbers_in(text: str) -> set[str]:
+    low = _safe_str(text).lower()
+    out: set[str] = set()
+    for m in _NUMBER_WORD_RE.finditer(low):
+        word = m.group(1)
+        before = low[max(0, m.start() - 10) : m.start()]
+        if word == "cent" and before.rstrip().endswith("pour"):
+            continue
+        if word == "neuf" and re.search(r"(tout|flambant)[\s-]*$", before):
+            continue
+        out.add(str(_NUMBER_WORDS[word]))
+    return out
+
+
 _FR_VOUS_RE = re.compile(r"\b(vous|votre|vos|vôtre|vôtres)\b", re.IGNORECASE)
 
 
@@ -2284,6 +2310,9 @@ def _caption_problem(headline: str, caption: str, hashtags: list[str], allowed_n
     extra = _numbers_in(blob) - allowed_numbers
     if extra:
         return f"nombre non fourni: {sorted(extra)[:3]}"
+    extra_words = _spelled_numbers_in(blob) - allowed_numbers
+    if extra_words:
+        return f"nombre écrit en lettres non fourni: {sorted(extra_words, key=int)[:3]}"
     for brand in _CAPTION_BANNED_BRANDS:
         if brand in lowered:
             return f"marque tierce: {brand}"
