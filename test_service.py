@@ -152,6 +152,36 @@ with TestClient(A.app) as c:
     # 200/120 ne sont plus dans les faits : doit être rejeté
     check("nombres vérifiés par rapport aux faits reçus", r["source"] == "fallback", r)
 
+    # --- charte éditoriale (fichier réel du site) ---
+    charter = json.load(open(r"C:\Users\smn02\giftplayz-rewards-hub\appwrite\shared\marketingCharter.json", encoding="utf-8"))
+    payloads.clear()
+    r = caption(good, charter=charter)
+    sys_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    check("charte : acceptée et transmise au modèle", r["source"] == "groq" and r["charter"] == charter["version"] and "CHARTE ÉDITORIALE" in sys_text and "Expressions INTERDITES" in sys_text, r)
+
+    cases = {
+        "promesse de revenu": {"headline": "200 € retirés", "caption": "Un complément de revenu, 3 retraits.", "hashtags": []},
+        "urgence": {"headline": "200 € retirés", "caption": "Dernière chance de jouer, 3 retraits.", "hashtags": []},
+        "emoji": {"headline": "200 € retirés", "caption": "3 retraits confirmés 🎉", "hashtags": []},
+        "exclamations": {"headline": "200 € retirés !", "caption": "3 retraits confirmés !", "hashtags": []},
+        "majuscules": {"headline": "200 € retirés", "caption": "3 RETRAITS CONFIRMÉS SUR LE SITE CETTE SEMAINE", "hashtags": []},
+        "gain garanti": {"headline": "200 € retirés", "caption": "Des gains garantis, 3 retraits.", "hashtags": []},
+    }
+    for label, obj in cases.items():
+        r = caption(json.dumps(obj), charter=charter)
+        check(f"charte : {label} rejeté", r["source"] == "fallback" and r["reason"].startswith("rejected: charte"), r)
+
+    ok_disclaimer = json.dumps({"headline": "200 € retirés", "caption": "3 retraits confirmés. Gains non garantis. Tu veux essayer ?", "hashtags": ["GiftPlayz"]})
+    r = caption(ok_disclaimer, charter=charter)
+    check("charte : « gains non garantis » reste permis", r["source"] == "groq", r)
+
+    many = json.dumps({"headline": "200 € retirés", "caption": "3 retraits confirmés.", "hashtags": ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf"]})
+    r = caption(many, charter=charter)
+    check("charte : 5 hashtags au plus", r["source"] == "groq" and len(r["hashtags"]) == 5, r)
+
+    r = caption(good, charter={"principles": "n'importe quoi", "hardRules": {"bannedPhrases": "x", "maxExclamations": "abc"}, "voice": 42})
+    check("charte mal formée ignorée sans erreur", r["source"] == "groq", r)
+
     mode["v"] = "ok"
     bad = c.post("/internal/marketing-caption", json={"highlight": {}})
     check("highlight vide refusé (400)", bad.status_code == 400)

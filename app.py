@@ -2137,7 +2137,9 @@ _CAPTION_LANGS = {"fr", "en", "es", "de", "it", "nl"}
 _CAPTION_BANNED_BRANDS = (
     "amazon", "paypal", "steam", "netflix", "google play", "apple", "itunes", "spotify", "playstation", "xbox", "nintendo", "uber",
 )
-_CAPTION_BANNED_PROMISES = ("garanti", "garantie", "guaranteed", "sans effort", "argent facile", "easy money", "devenir riche", "get rich")
+_CAPTION_BANNED_PROMISES = ("sans effort", "argent facile", "easy money", "devenir riche", "get rich")
+# « garanti » est interdit sauf dans la formule honnête « non garanti(s) » / « not guaranteed ».
+_CAPTION_GUARANTEE_RE = re.compile(r"(?<!non )(?<!pas )(?<!not )(?<!non-)\b(garanti(?:e|s|es)?|guaranteed)\b")
 _CAPTION_FALLBACK_CTA = {
     "fr": "Rejoins GiftPlayz.",
     "en": "Join GiftPlayz.",
@@ -2201,9 +2203,61 @@ def _clean_hashtags(raw, limit: int = 5) -> list[str]:
     return out
 
 
-def _caption_problem(headline: str, caption: str, hashtags: list[str], allowed_numbers: set[str]) -> str | None:
+_EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF☀-➿\U0001F000-\U0001F2FF⭐⬆✅❌]")
+
+
+def _clean_charter(raw) -> dict:
+    """Charte éditoriale envoyée par le site (appwrite/shared/marketingCharter.json). Tout est borné et nettoyé :
+    le service ne fait jamais confiance à la taille ou au type de ce qu'il reçoit."""
+    raw = raw if isinstance(raw, dict) else {}
+
+    def strings(value, limit: int, max_len: int) -> list[str]:
+        items = value if isinstance(value, list) else []
+        out = []
+        for item in items[:limit]:
+            text = _safe_str(item).strip()
+            if text:
+                out.append(text[:max_len])
+        return out
+
+    hard = raw.get("hardRules") if isinstance(raw.get("hardRules"), dict) else {}
+    voice = raw.get("voice") if isinstance(raw.get("voice"), dict) else {}
+    principles = raw.get("principles") if isinstance(raw.get("principles"), list) else []
+
+    def small_int(value, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(value)))
+        except Exception:
+            return default
+
+    return {
+        "version": _safe_str(raw.get("version"))[:20],
+        "voice": _safe_str(voice.get("summary"))[:300],
+        "person": _safe_str(voice.get("person"))[:40],
+        "avoid": strings(voice.get("avoid"), 12, 80),
+        "structure": strings(raw.get("structure"), 8, 250),
+        "rules": strings([p.get("rule") for p in principles if isinstance(p, dict)], 14, 320),
+        "banned": [t.lower() for t in strings(hard.get("bannedPhrases"), 80, 60)],
+        "max_exclamations": small_int(hard.get("maxExclamations"), 1, 0, 5),
+        "max_hashtags": small_int(hard.get("maxHashtags"), 5, 0, 10),
+        "no_emoji": bool(hard.get("noEmoji", True)),
+    }
+
+
+def _caption_problem(headline: str, caption: str, hashtags: list[str], allowed_numbers: set[str], charter: dict | None = None) -> str | None:
     blob = f"{headline}\n{caption}\n{' '.join(hashtags)}"
     lowered = blob.lower()
+    if charter:
+        for phrase in charter.get("banned", []):
+            if phrase and phrase in lowered:
+                return f"charte, expression interdite: {phrase}"
+        if blob.count("!") > charter.get("max_exclamations", 1):
+            return "charte, trop de points d'exclamation"
+        if charter.get("no_emoji", True) and _EMOJI_RE.search(blob):
+            return "charte, emoji interdit"
+        letters = [c for c in caption if c.isalpha()]
+        if len(letters) > 20 and sum(1 for c in letters if c.isupper()) / len(letters) > 0.4:
+            return "charte, trop de majuscules"
     extra = _numbers_in(blob) - allowed_numbers
     if extra:
         return f"nombre non fourni: {sorted(extra)[:3]}"
@@ -2213,6 +2267,8 @@ def _caption_problem(headline: str, caption: str, hashtags: list[str], allowed_n
     for word in _CAPTION_BANNED_PROMISES:
         if word in lowered:
             return f"promesse interdite: {word}"
+    if _CAPTION_GUARANTEE_RE.search(lowered):
+        return "promesse interdite: garanti"
     return None
 
 
@@ -2250,6 +2306,8 @@ async def internal_marketing_caption(request: Request):
     detail_in = _safe_str(highlight.get("detail")).strip()
     figures = highlight.get("figures") if isinstance(highlight.get("figures"), (dict, list)) else {}
     allowed = _numbers_in(headline_in) | _numbers_in(detail_in) | _numbers_in_value(figures)
+    charter = _clean_charter(body.get("charter"))
+    hashtag_limit = charter["max_hashtags"] or 5
 
     sys_prompt = (
         "Tu rédiges des publications sobres et professionnelles pour GiftPlayz, un site de récompenses "
@@ -2261,12 +2319,26 @@ async def internal_marketing_caption(request: Request):
         "pas de point d'exclamation répété; ne cite aucun pseudo sauf s'il est dans les faits. "
         'Réponds UNIQUEMENT en JSON valide: {"headline":"...","caption":"...","hashtags":["..."]}.'
     )
+    if charter["voice"] or charter["rules"]:
+        parts = ["", "CHARTE ÉDITORIALE À SUIVRE (prioritaire sur ton style habituel):"]
+        if charter["voice"]:
+            parts.append(f"Voix: {charter['voice']}" + (f" Adresse: {charter['person']}." if charter["person"] else ""))
+        if charter["avoid"]:
+            parts.append("À éviter: " + "; ".join(charter["avoid"]) + ".")
+        if charter["structure"]:
+            parts.append("Structure: " + " ".join(f"({i + 1}) {t}" for i, t in enumerate(charter["structure"])))
+        if charter["rules"]:
+            parts.append("Principes: " + " ".join(f"- {t}" for t in charter["rules"]))
+        if charter["banned"]:
+            parts.append("Expressions INTERDITES (le texte sera rejeté): " + ", ".join(charter["banned"][:40]) + ".")
+        parts.append(f"Maximum {charter['max_exclamations']} point d'exclamation, aucun emoji, au plus {hashtag_limit} hashtags.")
+        sys_prompt += "\n".join(parts)
     user_prompt = (
         f"Temps fort à annoncer: {headline_in}\n"
         f"Détail: {detail_in or '(aucun)'}\n"
         f"Faits chiffrés autorisés (JSON): {json.dumps(figures, ensure_ascii=False)[:1500]}\n"
         f"Longueur maximale de la légende: {max_len} caractères. Titre court (moins de 70 caractères). "
-        "3 à 5 hashtags sans espaces."
+        f"Hashtags: {hashtag_limit} au plus, sans espaces."
     )
 
     reason = "llm_unavailable"
@@ -2281,12 +2353,12 @@ async def internal_marketing_caption(request: Request):
         if obj:
             headline = _safe_str(obj.get("headline")).strip()[:90]
             caption = _safe_str(obj.get("caption")).strip()
-            hashtags = _clean_hashtags(obj.get("hashtags"))
+            hashtags = _clean_hashtags(obj.get("hashtags"), limit=hashtag_limit)
             if not headline or not caption:
                 reason = "llm_incomplete"
             else:
                 caption = caption[:max_len].rstrip()
-                problem = _caption_problem(headline, caption, hashtags, allowed)
+                problem = _caption_problem(headline, caption, hashtags, allowed, charter)
                 if problem is None:
                     return {
                         "headline": headline,
@@ -2297,10 +2369,11 @@ async def internal_marketing_caption(request: Request):
                         "reason": "validated",
                         "network": network,
                         "lang": lang,
+                        "charter": charter["version"],
                     }
                 reason = f"rejected: {problem}"
         else:
             reason = "llm_not_json"
 
     fb = _fallback_caption(highlight, lang, max_len)
-    return {**fb, "source": "fallback", "model": "", "reason": reason, "network": network, "lang": lang}
+    return {**fb, "source": "fallback", "model": "", "reason": reason, "network": network, "lang": lang, "charter": charter["version"]}
