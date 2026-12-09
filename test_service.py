@@ -1,0 +1,151 @@
+"""
+Tests du service IA (traduction + chat de support + outils internes) avec un FAUX Groq : aucun appel réseau, aucune clé réelle.
+    pip install fastapi httpx requests python-dotenv
+    python test_service.py
+"""
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+os.environ["GROQ_API_KEY"] = "gsk_fake_test_key"
+os.environ.pop("IA_INTERNAL_TOKEN", None)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import requests
+
+calls: list = []
+mode = {"v": "ok", "content": ""}
+
+
+class FakeResp:
+    def __init__(self, status, payload):
+        self.status_code = status
+        self._p = payload
+        self.ok = status < 400
+        self.text = str(payload)
+
+    def json(self):
+        return self._p
+
+
+def fake_post(url, **kw):
+    calls.append((url, kw.get("json", {}).get("model")))
+    assert url.startswith("https://api.groq.com/"), f"appel inattendu: {url}"
+    v = mode["v"]
+    if v == "ok":
+        return FakeResp(200, {"choices": [{"message": {"content": mode["content"] or "OK"}}]})
+    if v == "rate_then_ok":
+        return FakeResp(429, {"error": "rate"}) if len(calls) == 1 else FakeResp(200, {"choices": [{"message": {"content": "Bonjour"}}]})
+    if v == "bad_key":
+        return FakeResp(401, {"error": "invalid key"})
+
+
+def no_get(*a, **k):
+    raise AssertionError("appel réseau GET inattendu")
+
+
+requests.post = fake_post
+requests.get = no_get
+
+import app as A
+from fastapi.testclient import TestClient
+
+A._translation_cache_path = lambda: Path(tempfile.gettempdir()) / "ia_cache_test.json"
+if A._translation_cache_path().exists():
+    A._translation_cache_path().unlink()
+
+failures = 0
+
+
+def check(label, cond, extra=""):
+    global failures
+    if cond:
+        print("  OK ", label)
+    else:
+        failures += 1
+        print("  KO ", label, extra)
+
+
+HL = {
+    "headline": "200 € retirés en 5 jours",
+    "detail": "3 retraits confirmés, le plus gros : 120 €.",
+    "figures": {"totalEur": 200, "count": 3, "biggestEur": 120},
+}
+
+with TestClient(A.app) as c:
+    h = c.get("/health").json()
+    check("health minimal", h["llm"] == {"provider": "groq", "configured": True} and "last_llm_error" not in h)
+
+    mode["v"], mode["content"] = "ok", "Atteindre le niveau 150"
+    r = c.post("/translate", json={"text": "player_reached_150_reachlevel", "target_lang": "fr"}).json()
+    check("traduction via Groq", r["translated"] == "Atteindre le niveau 150" and r["source"] == "groq")
+    n = len(calls)
+    r = c.post("/translate", json={"text": "player_reached_150_reachlevel", "target_lang": "fr"}).json()
+    check("traduction en cache", r["source"] == "cache" and len(calls) == n)
+
+    mode["v"] = "rate_then_ok"; calls.clear()
+    r = c.post("/translate", json={"text": "hello world", "target_lang": "fr"}).json()
+    check("modèle de secours", r["translated"] == "Bonjour" and [m for _, m in calls] == ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"], calls)
+
+    mode["v"] = "bad_key"; calls.clear()
+    r = c.post("/translate", json={"text": "another text", "target_lang": "fr"}).json()
+    check("clé refusée : texte d'origine, 1 essai", r["translated"] == "another text" and r["source"] == "fallback" and len(calls) == 1)
+
+    check("routes supprimées", all(c.get(p).status_code in (404, 405) for p in ["/recommendations/x", "/personalization/x", "/offer-progress-notifications", "/llm-test"]))
+
+    # --- ping ---
+    A._PING_CACHE.update({"at": 0.0, "value": None})
+    mode["v"], mode["content"] = "ok", "OK"; calls.clear()
+    p = c.get("/internal/llm-ping").json()
+    check("ping ok", p["ok"] is True and p["model"] == "llama-3.3-70b-versatile" and p["cached"] is False, p)
+    p2 = c.get("/internal/llm-ping").json()
+    check("ping mis en cache (1 seul appel)", p2["cached"] is True and len(calls) == 1)
+    A._PING_CACHE.update({"at": 0.0, "value": None}); mode["v"] = "bad_key"
+    p3 = c.get("/internal/llm-ping").json()
+    check("ping clé refusée", p3["ok"] is False and "401" in p3["error"], p3)
+
+    # --- légendes ---
+    def caption(content, hl=HL, **extra):
+        mode["v"], mode["content"] = "ok", content
+        return c.post("/internal/marketing-caption", json={"highlight": hl, "network": "instagram", "lang": "fr", **extra}).json()
+
+    good = json.dumps({"headline": "200 € retirés cette semaine", "caption": "3 retraits confirmés, dont un de 120 €.", "hashtags": ["#GiftPlayz", "Communauté"]})
+    r = caption(good)
+    check("légende valide acceptée", r["source"] == "groq" and r["reason"] == "validated" and r["hashtags"] == ["GiftPlayz", "Communauté"], r)
+
+    invented = json.dumps({"headline": "500 € retirés", "caption": "Un record.", "hashtags": ["GiftPlayz"]})
+    r = caption(invented)
+    check("chiffre inventé rejeté -> secours fixe", r["source"] == "fallback" and r["reason"].startswith("rejected: nombre") and "500" not in (r["headline"] + r["caption"] + " ".join(r["hashtags"])), r)
+
+    brand = json.dumps({"headline": "200 € retirés", "caption": "Des cartes Amazon pour 120 €.", "hashtags": []})
+    r = caption(brand)
+    check("marque tierce rejetée", r["source"] == "fallback" and "marque" in r["reason"], r)
+
+    promise = json.dumps({"headline": "200 € retirés", "caption": "Gains garantis, 3 retraits.", "hashtags": []})
+    r = caption(promise)
+    check("promesse de gain rejetée", r["source"] == "fallback" and "promesse" in r["reason"], r)
+
+    r = caption("pas du json du tout")
+    check("réponse non JSON -> secours", r["source"] == "fallback" and r["reason"] == "llm_not_json")
+
+    r = caption(good, hl={"headline": "1 250 € retirés", "detail": "", "figures": {"totalEur": 1250.5}})
+    # 200/120 ne sont plus dans les faits : doit être rejeté
+    check("nombres vérifiés par rapport aux faits reçus", r["source"] == "fallback", r)
+
+    mode["v"] = "ok"
+    bad = c.post("/internal/marketing-caption", json={"highlight": {}})
+    check("highlight vide refusé (400)", bad.status_code == 400)
+
+    # --- jeton interne ---
+    os.environ["IA_INTERNAL_TOKEN"] = "secret-test"
+    check("jeton requis quand défini", c.get("/internal/llm-ping").status_code == 401 and c.post("/internal/marketing-caption", json={"highlight": HL}).status_code == 401)
+    A._PING_CACHE.update({"at": 0.0, "value": None}); mode["v"], mode["content"] = "ok", "OK"
+    check("jeton valide accepté", c.get("/internal/llm-ping", headers={"x-internal-token": "secret-test"}).status_code == 200)
+    os.environ.pop("IA_INTERNAL_TOKEN", None)
+
+paths = sorted(r.path for r in A.app.routes if hasattr(r, "methods") and not r.path.startswith(("/openapi", "/docs", "/redoc")))
+check("routes exposées", paths == ["/health", "/internal/llm-ping", "/internal/marketing-caption", "/support/chat", "/translate"], paths)
+print("\nTOUT OK" if not failures else f"\n{failures} échec(s)")
+sys.exit(1 if failures else 0)

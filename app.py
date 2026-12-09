@@ -1,100 +1,26 @@
 from dotenv import load_dotenv
-load_dotenv()
-
 import os
-import pickle
 import json
-import random
 import re
-import uuid
 import hashlib
-from time import monotonic
-from threading import Lock
-from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qs
+from time import monotonic
 
 import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+load_dotenv()
+
+
 BASE_DIR = Path(__file__).resolve().parent
+
+
 resources: dict = {}
-SERVICE_VERSION = "2026-07-22-secure-personalization-curated-live-v1"
 
 
-def _personalization_cache_ttl_sec() -> int:
-    raw = os.environ.get("IA_PERSONALIZATION_CACHE_TTL_SEC") or ""
-    try:
-        n = int(str(raw).strip())
-    except Exception:
-        n = 1800
-    if n < 600:
-        n = 600
-    if n > 3600:
-        n = 3600
-    return n
-
-
-def _personalization_cache_max_entries() -> int:
-    raw = os.environ.get("IA_PERSONALIZATION_CACHE_MAX_ENTRIES") or ""
-    try:
-        n = int(str(raw).strip())
-    except Exception:
-        n = 2000
-    if n < 200:
-        n = 200
-    if n > 20000:
-        n = 20000
-    return n
-
-
-def _personalization_cache_key(user_id: str, limit_int: int, country: str | None, device: str | None) -> str:
-    c = str(country or "").strip().upper()
-    d = str(device or "").strip().lower()
-    return f"{user_id}:{int(limit_int)}:{c}:{d}"
-
-
-def _personalization_cache_get(key: str) -> dict | None:
-    ttl = _personalization_cache_ttl_sec()
-    lock = resources.setdefault("personalization_cache_lock", Lock())
-    cache = resources.setdefault("personalization_cache", {})
-    now = monotonic()
-    with lock:
-        entry = cache.get(key)
-        if not entry:
-            return None
-        ts = float(entry.get("ts") or 0.0)
-        if (now - ts) > float(ttl):
-            cache.pop(key, None)
-            return None
-        val = entry.get("val")
-        if not isinstance(val, dict):
-            cache.pop(key, None)
-            return None
-        return json.loads(json.dumps(val))
-
-
-def _personalization_cache_set(key: str, value: dict) -> None:
-    lock = resources.setdefault("personalization_cache_lock", Lock())
-    cache = resources.setdefault("personalization_cache", {})
-    now = monotonic()
-    with lock:
-        cache[key] = {"ts": now, "val": json.loads(json.dumps(value))}
-        max_entries = _personalization_cache_max_entries()
-        if len(cache) > max_entries:
-            items = list(cache.items())
-            items.sort(key=lambda kv: float((kv[1] or {}).get("ts") or 0.0))
-            drop = max(1, int(max_entries * 0.1))
-            for k, _ in items[:drop]:
-                cache.pop(k, None)
-
-
-
-
-
-
+SERVICE_VERSION = "2026-12-09-groq-translate-support-v1"
 
 
 def _supabase_headers() -> dict:
@@ -128,6 +54,7 @@ def _supabase_get(table: str, params: dict, timeout_s: int = 20) -> list[dict]:
         raise RuntimeError(f"Erreur Supabase {table}: HTTP {resp.status_code} - {resp.text}")
     return resp.json() or []
 
+
 def _supabase_post(table: str, payload, timeout_s: int = 20):
     rest_url = resources["supabase_rest_url"]
     headers = dict(resources["supabase_headers"])
@@ -142,6 +69,7 @@ def _supabase_post(table: str, payload, timeout_s: int = 20):
     if resp.status_code not in (200, 201):
         raise RuntimeError(f"Erreur Supabase POST {table}: HTTP {resp.status_code} - {resp.text}")
     return resp.json() or []
+
 
 def _supabase_patch(table: str, match: dict, payload: dict, timeout_s: int = 20) -> list[dict]:
     rest_url = resources["supabase_rest_url"]
@@ -164,6 +92,7 @@ def _supabase_patch(table: str, match: dict, payload: dict, timeout_s: int = 20)
     except Exception:
         return []
 
+
 def _supabase_rpc(func: str, body: dict, timeout_s: int = 20) -> dict:
     rest_url = resources["supabase_rest_url"]
     headers = resources["supabase_headers"]
@@ -182,6 +111,7 @@ def _supabase_rpc(func: str, body: dict, timeout_s: int = 20) -> dict:
     except Exception:
         return {}
 
+
 def _support_should_request_human(message: str) -> bool:
     m = _safe_str(message).strip().lower()
     if not m:
@@ -199,6 +129,7 @@ def _support_should_request_human(message: str) -> bool:
         "contact humain",
     ]
     return any(t in m for t in triggers)
+
 
 def _support_is_yes(message: str) -> bool:
     m = re.sub(r"[^a-z0-9àâçéèêëîïôûùüÿñæœ\s'-]+", " ", _safe_str(message).strip().lower())
@@ -222,6 +153,7 @@ def _support_is_yes(message: str) -> bool:
     if m.startswith("oui "):
         return True
     return False
+
 
 def _support_last_bot_asked_human_session(session_id: str) -> bool:
     sid = _safe_str(session_id).strip()
@@ -253,6 +185,7 @@ def _support_last_bot_asked_human_session(session_id: str) -> bool:
         return False
     except Exception:
         return False
+
 
 def _support_get_session_history(session_id: str, limit: int = 10) -> tuple[str, int]:
     sid = _safe_str(session_id).strip()
@@ -287,6 +220,7 @@ def _support_get_session_history(session_id: str, limit: int = 10) -> tuple[str,
     except Exception:
         return "", 0
 
+
 def _support_user_seems_blocked(message: str) -> bool:
     m = re.sub(r"\s+", " ", _safe_str(message).lower()).strip()
     if not m:
@@ -312,6 +246,7 @@ def _support_user_seems_blocked(message: str) -> bool:
     ]
     return any(t in m for t in triggers)
 
+
 def _support_bot_offered_human_recently(text: str) -> bool:
     s = _safe_str(text).lower()
     return (
@@ -331,6 +266,7 @@ def _support_bot_offered_human_recently(text: str) -> bool:
         or ("souhaitez-vous" in s and "humain" in s)
     )
 
+
 def _support_lang_from_locale(locale: str) -> str:
     loc = _safe_str(locale).strip().lower()
     if not loc:
@@ -339,6 +275,7 @@ def _support_lang_from_locale(locale: str) -> str:
     if primary in {"fr", "en", "es", "de", "it", "nl", "pt"}:
         return primary
     return ""
+
 
 def _support_detect_user_language(text: str, locale: str | None = None) -> str:
     hint = _support_lang_from_locale(_safe_str(locale))
@@ -375,6 +312,7 @@ def _support_detect_user_language(text: str, locale: str | None = None) -> str:
     if scores[best] == 0:
         return hint or "fr"
     return best
+
 
 def _support_i18n(lang: str, key: str) -> str:
     l = _safe_str(lang).strip().lower() or "fr"
@@ -427,31 +365,6 @@ def _support_i18n(lang: str, key: str) -> str:
     }
     return (t.get(key) or {}).get(l) or (t.get(key) or {}).get("fr") or ""
 
-def _support_last_bot_asked_human(ticket_id: str) -> bool:
-    try:
-        rows = _supabase_get(
-            "support_chat_ticket_messages",
-            params={
-                "select": "sender,message,created_at",
-                "ticket_id": f"eq.{ticket_id}",
-                "order": "created_at.desc",
-                "limit": "10",
-            },
-            timeout_s=5,
-        )
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            if _safe_str(r.get("sender")).lower() != "bot":
-                continue
-            txt = _safe_str(r.get("message")).lower()
-            if "parler" in txt and "humain" in txt:
-                return True
-            if "ouvrir" in txt and "ticket" in txt:
-                return True
-        return False
-    except Exception:
-        return False
 
 def _support_infer_ticket_subject(text: str) -> str:
     t = _safe_str(text).lower()
@@ -492,6 +405,7 @@ def _support_infer_ticket_subject(text: str) -> str:
 
     return "Support"
 
+
 def _support_suggest_subject_from_ticket(ticket_id: str, latest_message: str) -> str:
     tid = _safe_str(ticket_id).strip()
     if not tid:
@@ -523,85 +437,6 @@ def _support_suggest_subject_from_ticket(ticket_id: str, latest_message: str) ->
     except Exception:
         return _support_infer_ticket_subject(latest_message)
 
-def _support_get_ticket_state(ticket_id: str, user_id: str) -> dict | None:
-    tid = _safe_str(ticket_id).strip()
-    uid = _safe_str(user_id).strip()
-    if not tid or not uid:
-        return None
-    try:
-        rows = _supabase_get(
-            "support_chat_tickets",
-            params={
-                "select": "id,user_id,needs_human,status",
-                "id": f"eq.{tid}",
-                "user_id": f"eq.{uid}",
-                "limit": "1",
-            },
-            timeout_s=5,
-        )
-        if rows and isinstance(rows[0], dict):
-            return rows[0]
-    except Exception:
-        return None
-    return None
-
-def _support_get_or_create_ticket(user_id: str, message: str, ticket_id: str | None) -> tuple[str | None, bool]:
-    uid = _safe_str(user_id).strip()
-    if not uid or uid == "anonymous":
-        return None, False
-
-    provided = _safe_str(ticket_id).strip()
-    if provided:
-        try:
-            rows = _supabase_get(
-                "support_chat_tickets",
-                params={
-                    "select": "id,user_id",
-                    "id": f"eq.{provided}",
-                    "user_id": f"eq.{uid}",
-                    "limit": "1",
-                },
-                timeout_s=5,
-            )
-            if rows and isinstance(rows[0], dict) and _safe_str(rows[0].get("id")):
-                return _safe_str(rows[0].get("id")), False
-        except Exception:
-            pass
-
-    try:
-        existing = _supabase_get(
-            "support_chat_tickets",
-            params={
-                "select": "id,updated_at,status",
-                "user_id": f"eq.{uid}",
-                "needs_human": "eq.false",
-                "status": "in.(ouvert,en_cours)",
-                "order": "updated_at.desc",
-                "limit": "1",
-            },
-            timeout_s=5,
-        )
-        if existing and isinstance(existing[0], dict) and _safe_str(existing[0].get("id")):
-            return _safe_str(existing[0].get("id")), False
-    except Exception:
-        pass
-
-    created = _supabase_rpc(
-        "create_support_chat_ticket",
-        {
-            "p_user_id": uid,
-            "p_subject": "Support",
-            "p_first_message": _safe_str(message),
-        },
-        timeout_s=5,
-    )
-    if isinstance(created, str) and created:
-        return created, True
-    if isinstance(created, dict) and created.get("id"):
-        return _safe_str(created.get("id")), True
-    if isinstance(created, dict) and created.get("ticket_id"):
-        return _safe_str(created.get("ticket_id")), True
-    return None, False
 
 def _support_get_or_create_session(user_id: str, session_id: str | None) -> str | None:
     uid = _safe_str(user_id).strip()
@@ -658,6 +493,7 @@ def _support_get_or_create_session(user_id: str, session_id: str | None) -> str 
         return _safe_str(created.get("session_id"))
     return None
 
+
 def _support_open_human_ticket_count(user_id: str) -> int:
     uid = _safe_str(user_id).strip()
     if not uid or uid == "anonymous":
@@ -676,6 +512,7 @@ def _support_open_human_ticket_count(user_id: str) -> int:
         return len(rows or [])
     except Exception:
         return 0
+
 
 def _safe_str(value) -> str:
     if value is None:
@@ -701,82 +538,14 @@ def safe_int(value, default: int = 0) -> int:
         return default
 
 
-def clamp01(value: float) -> float:
-    try:
-        x = float(value)
-    except Exception:
-        return 0.0
-    if x < 0.0:
-        return 0.0
-    if x > 1.0:
-        return 1.0
-    return x
-
-
-def _extract_first_json_object(text: str) -> dict | None:
-    s = _safe_str(text).strip()
-    if not s:
-        return None
-
-    try:
-        obj = json.loads(s)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        pass
-
-    try:
-        start = s.find("{")
-        if start == -1:
-            return None
-        depth = 0
-        for i in range(start, len(s)):
-            ch = s[i]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    candidate = s[start : i + 1]
-                    obj = json.loads(candidate)
-                    if isinstance(obj, dict):
-                        return obj
-                    return None
-    except Exception:
-        return None
-
-    return None
-
-
-def _require_internal_token(request: Request) -> None:
-    expected = _safe_str(os.environ.get("IA_INTERNAL_TOKEN")).strip()
-    if not expected:
-        return
-    provided = _safe_str(request.headers.get("x-internal-token") or request.headers.get("X-Internal-Token")).strip()
-    if not provided or provided != expected:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-
-def _llm_status() -> dict:
-    ollama_base_url = _safe_str(os.environ.get("OLLAMA_BASE_URL")).strip().rstrip("/")
-    ollama_model = _safe_str(os.environ.get("OLLAMA_MODEL")).strip() or "llama3.1:8b"
-    hf_key = _safe_str(os.environ.get("HUGGINGFACE_API_KEY")).strip()
-    hf_model = _safe_str(os.environ.get("HUGGINGFACE_MODEL")).strip() or "HuggingFaceTB/SmolLM3-3B:hf-inference"
-    return {
-        "ollama_configured": bool(ollama_base_url),
-        "ollama_base_url": ollama_base_url,
-        "ollama_model": ollama_model,
-        "huggingface_configured": bool(hf_key),
-        "huggingface_api_key_length": len(hf_key) if hf_key else 0,
-        "huggingface_model": hf_model,
-    }
-
 def _is_translate_strict() -> bool:
     v = _safe_str(os.environ.get("TRANSLATE_STRICT")).strip().lower()
     return v in {"1", "true", "yes", "on"}
 
+
 def _translation_cache_path() -> Path:
     return BASE_DIR / "translations_cache.json"
+
 
 def _load_translation_cache() -> dict:
     try:
@@ -790,6 +559,7 @@ def _load_translation_cache() -> dict:
     except Exception:
         return {}
 
+
 def _save_translation_cache(cache: dict) -> None:
     try:
         p = _translation_cache_path()
@@ -798,11 +568,13 @@ def _save_translation_cache(cache: dict) -> None:
     except Exception:
         pass
 
+
 def _cache_key_for_translation(text: str, target_lang: str) -> str:
     s = _safe_str(text).strip()
     tl = _safe_str(target_lang).strip().lower() or "fr"
     h = hashlib.sha256(s.encode("utf-8")).hexdigest()
     return f"{tl}:{h}"
+
 
 def _get_cached_translation(text: str, target_lang: str) -> str | None:
     try:
@@ -812,6 +584,7 @@ def _get_cached_translation(text: str, target_lang: str) -> str | None:
         return _safe_str(val).strip() if val else None
     except Exception:
         return None
+
 
 def _set_cached_translation(text: str, target_lang: str, translated: str) -> None:
     try:
@@ -860,863 +633,6 @@ def _normalize_for_translation(text: str) -> str:
     # Fallback: return cleaned words
     return words
 
-def _deterministic_translate(prepared_text: str, target_lang: str) -> str | None:
-    tl = (_safe_str(target_lang).strip().lower() or "fr")
-    s = _safe_str(prepared_text).strip()
-    if not s:
-        return None
-    # Patterns: "Reach level N", "Reach distance level N", "Reach line level N"
-    m = re.match(r"^reach\s+(level|distance level|line level)\s+(\d+)$", s, flags=re.IGNORECASE)
-    if not m:
-        return None
-    kind = m.group(1).lower()
-    n = m.group(2)
-    templates = {
-        "fr": {
-            "level": "Atteindre le niveau {n}",
-            "distance level": "Atteindre le niveau de distance {n}",
-            "line level": "Atteindre le niveau de ligne {n}",
-        },
-        "de": {
-            "level": "Erreiche Level {n}",
-            "distance level": "Erreiche Distanzlevel {n}",
-            "line level": "Erreiche Linienlevel {n}",
-        },
-        "es": {
-            "level": "Alcanzar nivel {n}",
-            "distance level": "Alcanzar nivel de distancia {n}",
-            "line level": "Alcanzar nivel de línea {n}",
-        },
-        "it": {
-            "level": "Raggiungi il livello {n}",
-            "distance level": "Raggiungi il livello di distanza {n}",
-            "line level": "Raggiungi il livello di linea {n}",
-        },
-        "nl": {
-            "level": "Bereik level {n}",
-            "distance level": "Bereik afstandsniveau {n}",
-            "line level": "Bereik lijnniveau {n}",
-        },
-        "en": {
-            "level": "Reach level {n}",
-            "distance level": "Reach distance level {n}",
-            "line level": "Reach line level {n}",
-        },
-    }
-    lang_templates = templates.get(tl) or templates["en"]
-    template = lang_templates.get(kind) or lang_templates["level"]
-    return template.format(n=n)
-
-def _ollama_chat(system_prompt: str, user_prompt: str, max_tokens: int, temperature: float) -> dict | None:
-    base_url = _safe_str(os.environ.get("OLLAMA_BASE_URL")).strip().rstrip("/")
-    if not base_url:
-        return None
-
-    model = _safe_str(os.environ.get("OLLAMA_MODEL")).strip() or "llama3.1:8b"
-    last_err = ""
-
-    try:
-        resp = requests.post(
-            f"{base_url}/api/chat",
-            headers={"Content-Type": "application/json"},
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "stream": False,
-                "options": {"temperature": float(temperature), "num_predict": int(max_tokens)},
-            },
-            timeout=60,
-        )
-        if resp.ok:
-            data = resp.json() or {}
-            msg = data.get("message") or {}
-            content = _safe_str(msg.get("content")).strip()
-            if content:
-                resources.pop("last_llm_error", None)
-                return {"content": content, "source": "ollama", "model": model}
-        else:
-            last_err = f"ollama /api/chat HTTP {resp.status_code}: {_safe_str(resp.text)[:240]}"
-    except Exception:
-        last_err = "ollama /api/chat error"
-
-    try:
-        prompt = f"{system_prompt}\n\n{user_prompt}".strip()
-        resp = requests.post(
-            f"{base_url}/api/generate",
-            headers={"Content-Type": "application/json"},
-            json={
-                "model": model,
-                "prompt": prompt,
-                "stream": False,
-                "keep_alive": "10m",
-                "options": {"temperature": float(temperature), "num_predict": int(max_tokens)},
-            },
-            timeout=60,
-        )
-        if not resp.ok:
-            last_err = f"ollama /api/generate HTTP {resp.status_code}: {_safe_str(resp.text)[:240]}"
-            resources["last_llm_error"] = last_err
-            return None
-        data = resp.json() or {}
-        content = _safe_str(data.get("response")).strip()
-        if not content:
-            last_err = "ollama /api/generate empty response"
-            resources["last_llm_error"] = last_err
-            return None
-        resources.pop("last_llm_error", None)
-        return {"content": content, "source": "ollama", "model": model}
-    except Exception:
-        last_err = "ollama /api/generate error"
-        if last_err:
-            resources["last_llm_error"] = last_err
-        return None
-
-
-def _huggingface_chat(system_prompt: str, user_prompt: str, max_tokens: int, temperature: float) -> dict | None:
-    hf_key = _safe_str(os.environ.get("HUGGINGFACE_API_KEY")).strip()
-    if not hf_key:
-        return None
-
-    configured = _safe_str(os.environ.get("HUGGINGFACE_MODEL")).strip() or "HuggingFaceTB/SmolLM3-3B:hf-inference"
-    fallback_models = [
-        configured,
-        "meta-llama/Meta-Llama-3-8B-Instruct",
-        "mistralai/Mistral-7B-Instruct",
-        "Qwen/Qwen2-7B-Instruct",
-        "HuggingFaceH4/zephyr-7b-beta",
-    ]
-    last_error = ""
-    for model in fallback_models:
-        try:
-            resp = requests.post(
-                "https://router.huggingface.co/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {hf_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "max_tokens": int(max_tokens),
-                    "temperature": float(temperature),
-                    "stream": False,
-                },
-                timeout=45,
-            )
-            if not resp.ok:
-                last_error = f"huggingface HTTP {resp.status_code}: {_safe_str(resp.text)[:240]}"
-                # Try next fallback if model unsupported/deprecated
-                if resp.status_code in (404, 410):
-                    continue
-                # If router returns structured error with model_no_longer_supported, also continue
-                try:
-                    err_json = resp.json()
-                    code = _safe_str(((err_json.get("error") or {}) or {}).get("code")).strip()
-                    if code == "model_no_longer_supported":
-                        continue
-                except Exception:
-                    pass
-                resources["last_llm_error"] = last_error
-                return None
-            raw = resp.json() or {}
-            content = ""
-            try:
-                content = _safe_str(((raw.get("choices") or [])[0] or {}).get("message", {}).get("content"))
-            except Exception:
-                content = ""
-            content = _safe_str(content).strip()
-            if not content:
-                last_error = "huggingface empty response"
-                continue
-            resources.pop("last_llm_error", None)
-            return {"content": content, "source": "huggingface", "model": model}
-        except Exception as e:
-            last_error = f"huggingface error: {e}"
-            continue
-    resources["last_llm_error"] = last_error or "huggingface: all fallback models failed"
-    return None
-
-
-def _chat_llm(system_prompt: str, user_prompt: str, max_tokens: int = 220, temperature: float = 0.8) -> dict | None:
-    ollama_configured = bool(_safe_str(os.environ.get("OLLAMA_BASE_URL")).strip())
-    hf_configured = bool(_safe_str(os.environ.get("HUGGINGFACE_API_KEY")).strip())
-    if not ollama_configured and not hf_configured:
-        resources["last_llm_error"] = "LLM non configuré (définir HUGGINGFACE_API_KEY ou OLLAMA_BASE_URL)"
-        return None
-
-    ollama_first = ollama_configured
-    if ollama_first:
-        r = _ollama_chat(system_prompt=system_prompt, user_prompt=user_prompt, max_tokens=max_tokens, temperature=temperature)
-        if r:
-            return r
-    r = _huggingface_chat(system_prompt=system_prompt, user_prompt=user_prompt, max_tokens=max_tokens, temperature=temperature)
-    if r:
-        return r
-    if not ollama_first:
-        r = _ollama_chat(system_prompt=system_prompt, user_prompt=user_prompt, max_tokens=max_tokens, temperature=temperature)
-        if r:
-            return r
-    return None
-
-
-def _fallback_quiz(topic: str | None, difficulty: str | None) -> dict:
-    topic_s = _safe_str(topic).strip() or "culture_generale"
-    diff_s = _safe_str(difficulty).strip().lower() or "medium"
-
-    points_map = {"easy": 150, "medium": 300, "hard": 500, "expert": 800}
-    default_points = points_map.get(diff_s, 300)
-
-    bank = [
-        {
-            "topic": "culture_generale",
-            "difficulty": "easy",
-            "question": "Quel est le plus grand océan sur Terre ?",
-            "answers": ["océan pacifique", "pacifique"],
-            "points": points_map["easy"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "easy",
-            "question": "Quelle planète est surnommée la planète rouge ?",
-            "answers": ["mars"],
-            "points": points_map["easy"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "easy",
-            "question": "Combien de continents y a-t-il sur Terre ?",
-            "answers": ["7", "sept"],
-            "points": points_map["easy"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "easy",
-            "question": "Quel animal est surnommé le roi de la jungle ?",
-            "answers": ["lion", "le lion"],
-            "points": points_map["easy"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "medium",
-            "question": "Dans quel pays se trouve la ville de Marrakech ?",
-            "answers": ["maroc", "le maroc"],
-            "points": points_map["medium"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "medium",
-            "question": "Quel est l'auteur de « Les Misérables » ?",
-            "answers": ["victor hugo", "hugo"],
-            "points": points_map["medium"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "medium",
-            "question": "Quelle est la capitale du Canada ?",
-            "answers": ["ottawa"],
-            "points": points_map["medium"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "medium",
-            "question": "Quel instrument mesure la pression atmosphérique ?",
-            "answers": ["barometre", "baromètre"],
-            "points": points_map["medium"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "medium",
-            "question": "Quel est le fleuve qui traverse Paris ?",
-            "answers": ["seine", "la seine"],
-            "points": points_map["medium"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "medium",
-            "question": "Dans quel pays se trouve la ville de Kyoto ?",
-            "answers": ["japon", "le japon"],
-            "points": points_map["medium"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "medium",
-            "question": "Quel est l'élément chimique dont le symbole est O ?",
-            "answers": ["oxygene", "oxygène"],
-            "points": points_map["medium"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "hard",
-            "question": "Quelle est la capitale de la Nouvelle-Zélande ?",
-            "answers": ["wellington"],
-            "points": points_map["hard"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "hard",
-            "question": "Quel physicien a formulé les lois du mouvement et la gravitation universelle ?",
-            "answers": ["isaac newton", "newton"],
-            "points": points_map["hard"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "hard",
-            "question": "Dans quel pays se trouve la région du Transylvanie ?",
-            "answers": ["roumanie", "la roumanie"],
-            "points": points_map["hard"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "hard",
-            "question": "Quel traité de 1919 a officiellement mis fin à la Première Guerre mondiale (avec l'Allemagne) ?",
-            "answers": ["traite de versailles", "traité de versailles", "versailles"],
-            "points": points_map["hard"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "hard",
-            "question": "Quel est le nom du processus par lequel une plante convertit l'énergie lumineuse en énergie chimique ?",
-            "answers": ["photosynthese", "photosynthèse"],
-            "points": points_map["hard"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "hard",
-            "question": "Quel est le nom de la mer intérieure située entre l'Europe, l'Asie et l'Afrique ?",
-            "answers": ["mer mediterranee", "mer méditerranée", "mediterranee", "méditerranée"],
-            "points": points_map["hard"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "hard",
-            "question": "Quelle est la particule porteuse de l'interaction électromagnétique ?",
-            "answers": ["photon", "le photon"],
-            "points": points_map["hard"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "expert",
-            "question": "Quel mathématicien a formulé le théorème d'incomplétude (1931) ?",
-            "answers": ["kurt godel", "kurt gödel", "godel", "gödel"],
-            "points": points_map["expert"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "expert",
-            "question": "Dans quelle ville se situe le siège de l'Organisation des Nations unies pour l'éducation, la science et la culture (UNESCO) ?",
-            "answers": ["paris"],
-            "points": points_map["expert"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "expert",
-            "question": "Quel est le nom de l'algorithme de chiffrement symétrique qui a succédé à DES comme standard (2001) ?",
-            "answers": ["aes", "advanced encryption standard", "rijndael"],
-            "points": points_map["expert"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "expert",
-            "question": "Quel est le nom de la métrique cosmologique utilisée dans le modèle standard pour un Univers homogène et isotrope ?",
-            "answers": ["flrw", "friedmann lematre robertson walker", "friedmann-lamaitre-robertson-walker", "friedmann lematre robertson walker"],
-            "points": points_map["expert"],
-        },
-        {
-            "topic": "culture_generale",
-            "difficulty": "expert",
-            "question": "Quel est le nom du principe selon lequel un système quantique ne peut pas être décrit indépendamment de l'appareil de mesure, popularisé par l'école de Copenhague ?",
-            "answers": ["complementarite", "complémentarité", "principe de complementarite", "principe de complémentarité"],
-            "points": points_map["expert"],
-        },
-    ]
-
-    candidates = [q for q in bank if q["topic"] == topic_s and q["difficulty"] == diff_s]
-    if not candidates:
-        candidates = [q for q in bank if q["topic"] == topic_s] or bank
-
-    recent = resources.setdefault("recent_quiz_questions", [])
-    if not isinstance(recent, list):
-        recent = []
-        resources["recent_quiz_questions"] = recent
-    recent_set = {(_safe_str(x).strip()) for x in recent if _safe_str(x).strip()}
-    fresh = [q for q in candidates if _safe_str(q.get("question")).strip() not in recent_set]
-    chosen = random.choice(fresh or candidates)
-    qtxt = _safe_str(chosen.get("question")).strip()
-    if qtxt:
-        recent.append(qtxt)
-        if len(recent) > 25:
-            del recent[:-25]
-    return {
-        "id": str(uuid.uuid4()),
-        "topic": chosen["topic"],
-        "difficulty": chosen["difficulty"],
-        "question": chosen["question"],
-        "answers": chosen["answers"],
-        "points": safe_int(chosen.get("points"), default_points) or default_points,
-        "source": "fallback",
-    }
-
-
-def _generate_quiz_llm(topic: str | None, difficulty: str | None) -> dict | None:
-    topic_s = _safe_str(topic).strip() or "culture_generale"
-    diff_s = _safe_str(difficulty).strip().lower() or "medium"
-    points_map = {"easy": 150, "medium": 300, "hard": 500, "expert": 800}
-    target_points = points_map.get(diff_s, 300)
-    difficulty_rules = {
-        "easy": "Niveau easy: question très accessible, connue du grand public, sans piège.",
-        "medium": "Niveau medium: question accessible mais pas triviale, nécessite un minimum de culture générale.",
-        "hard": "Niveau hard: question difficile, évite les évidences (capitale/planète/couleur).",
-        "expert": "Niveau expert: question très difficile et précise, évite les évidences, privilégie histoire/sciences/art/geopolitique.",
-    }
-    rules = difficulty_rules.get(diff_s, difficulty_rules["medium"])
-
-    sys_prompt = (
-        "Tu génères une question de quiz de culture générale en français. "
-        "Réponds UNIQUEMENT en JSON valide, sans texte autour."
-    )
-    recent = resources.setdefault("recent_quiz_questions", [])
-    if not isinstance(recent, list):
-        recent = []
-        resources["recent_quiz_questions"] = recent
-    recent_set = {(_safe_str(x).strip()) for x in recent if _safe_str(x).strip()}
-
-    last_questions = [q for q in reversed(recent) if _safe_str(q).strip()][:5]
-    last_questions_txt = "\n".join([f"- {_safe_str(q).strip()}" for q in last_questions if _safe_str(q).strip()])
-
-    llm = None
-    obj = None
-    question = ""
-    answers_raw = None
-    points_raw = None
-    for _ in range(3):
-        avoid_block = f"\nNe répète pas ces questions:\n{last_questions_txt}\n" if last_questions_txt else "\n"
-        user_prompt = (
-            "Génère une question (une seule) et les réponses acceptées. "
-            "Contraintes:\n"
-            f"- topic: {topic_s}\n"
-            f"- difficulté: {diff_s}\n"
-            f"- {rules}\n"
-            "- la question doit être claire et courte\n"
-            "- réponses acceptées: 1 à 4 variantes (minuscules, sans ponctuation)\n"
-            f"- points: entier EXACT ({target_points})\n"
-            f"{avoid_block}\n"
-            "Format JSON attendu:\n"
-            "{\n"
-            '  "question": "…",\n'
-            '  "answers": ["…"],\n'
-            f'  "points": {target_points}\n'
-            "}"
-        )
-
-        llm = _chat_llm(system_prompt=sys_prompt, user_prompt=user_prompt, max_tokens=220, temperature=0.8)
-        if not llm:
-            return None
-
-        obj = _extract_first_json_object(_safe_str(llm.get("content")))
-        if not obj:
-            continue
-
-        question = _safe_str(obj.get("question")).strip()
-        answers_raw = obj.get("answers")
-        points_raw = obj.get("points")
-        if not question:
-            continue
-        if question in recent_set:
-            continue
-        break
-    if not question:
-        return None
-
-    answers: list[str] = []
-    if isinstance(answers_raw, list):
-        for a in answers_raw[:4]:
-            s = _safe_str(a).strip().lower()
-            s = re.sub(r"\s+", " ", s)
-            if s:
-                answers.append(s)
-    elif isinstance(answers_raw, str):
-        s = _safe_str(answers_raw).strip().lower()
-        s = re.sub(r"\s+", " ", s)
-        if s:
-            answers.append(s)
-    if not answers:
-        return None
-
-    try:
-        points = int(float(points_raw)) if points_raw is not None else 25
-    except Exception:
-        points = target_points
-    points = target_points
-
-    qtxt = _safe_str(question).strip()
-    if qtxt:
-        recent.append(qtxt)
-        if len(recent) > 25:
-            del recent[:-25]
-
-    return {
-        "id": str(uuid.uuid4()),
-        "topic": topic_s,
-        "difficulty": diff_s,
-        "question": question,
-        "answers": answers,
-        "points": points,
-        "source": _safe_str(llm.get("source")) or "llm",
-        "model": _safe_str(llm.get("model")) or "",
-    }
-
-
-def _pick_top_providers(items, limit: int) -> list[str]:
-    if not isinstance(items, list):
-        return []
-    rows = [x for x in items if isinstance(x, dict)]
-    rows.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
-    out: list[str] = []
-    for r in rows[: max(0, int(limit))]:
-        p = _safe_str(r.get("provider")).strip().lower()
-        if p:
-            out.append(p)
-    return out
-
-
-def _pick_top_offers(items, limit: int) -> list[dict]:
-    if not isinstance(items, list):
-        return []
-    rows = [x for x in items if isinstance(x, dict)]
-    rows.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
-    out: list[dict] = []
-    for r in rows[: max(0, int(limit))]:
-        offer_id = _safe_str(r.get("offer_id")).strip()
-        title = _safe_str(r.get("title")).strip()
-        payout_points = safe_int(r.get("payout_points"), 0)
-        if offer_id or title:
-            out.append({"offer_id": offer_id, "title": title, "payout_points": payout_points})
-    return out
-
-
-def _stable_pick_index(seed: str, n: int) -> int:
-    if n <= 0:
-        return 0
-    h = hashlib.sha256(_safe_str(seed).encode("utf-8")).hexdigest()
-    v = int(h[:12], 16) if h else 0
-    return v % n
-
-
-def _stable_choice(seed: str, options: list[str]) -> str:
-    if not options:
-        return ""
-    return options[_stable_pick_index(seed, len(options))]
-
-ACTIVE_SURVEY_PROVIDERS = {"cpx", "rapidoreach", "ayet"}
-
-def _provider_label(provider: str) -> str:
-    p = _safe_str(provider).strip().lower()
-    if p == "cpx":
-        return "CPX Research"
-    if p == "rapidoreach":
-        return "RapidoReach"
-    if p == "ayet":
-        return "ayeT-Studios"
-    if p == "timewall":
-        return "TimeWall"
-    if p == "theoremreach":
-        return "TheoremReach"
-    if p == "bitcotasks":
-        return "BitcoTasks"
-    if p == "offery":
-        return "Offery"
-    if p == "adgem":
-        return "AdGem"
-    if p == "opinionuniverse":
-        return "OpinionUniverse"
-    return p.upper() if p else ""
-
-def _notif_focus_from_action_url(action_url: str) -> dict | None:
-    s = _safe_str(action_url).strip()
-    if not s:
-        return None
-    try:
-        parsed = urlsplit(s)
-        path = _safe_str(parsed.path).strip() or s.split("?")[0]
-        q = parse_qs(parsed.query or "")
-        if path == "/sondages":
-            provider = _safe_str((q.get("provider") or [""])[0]).strip().lower()
-            if provider and provider in ACTIVE_SURVEY_PROVIDERS:
-                return {"kind": "survey_provider", "provider": provider}
-            return None
-        if path == "/offres":
-            tab = _safe_str((q.get("tab") or [""])[0]).strip().lower()
-            iframe_id = _safe_str((q.get("iframeId") or [""])[0]).strip().lower()
-            if tab == "integrated" and iframe_id:
-                return {"kind": "iframe_provider", "provider": iframe_id}
-            return None
-        return None
-    except Exception:
-        return None
-
-
-def _fallback_notification_message(payload: dict) -> dict:
-    user_id = _safe_str(payload.get("user_id")).strip() or "unknown"
-    action_url = _safe_str(payload.get("action_url")).strip()
-    focus = _notif_focus_from_action_url(action_url)
-    personalization = payload.get("personalization")
-    if not isinstance(personalization, dict):
-        personalization = {}
-    mix = personalization.get("mix")
-    if not isinstance(mix, dict):
-        mix = {}
-    reason = _safe_str(mix.get("reason")).strip() or "balanced"
-    providers = personalization.get("providers")
-    if not isinstance(providers, dict):
-        providers = {}
-    top_surveys = _pick_top_providers((providers.get("surveys") or []), 2)
-    top_offerwalls = _pick_top_providers((providers.get("offerwalls") or []), 1)
-    top_iframes = _pick_top_providers((providers.get("iframes") or []), 1)
-    top_offers = _pick_top_offers((personalization.get("offers") or []), 2)
-
-    if focus and focus.get("kind") == "survey_provider":
-        p = _safe_str(focus.get("provider")).strip().lower()
-        if p in ACTIVE_SURVEY_PROVIDERS:
-            is_best = p in {"opinionuniverse"}
-            return {
-                "kind": "info",
-                "title": "Nouveau sondage disponible",
-                "body": (
-                    f"Les meilleurs sondages sont sur {_provider_label(p)}. Va voir maintenant et gagne des points."
-                    if is_best
-                    else f"Réponds au mur de sondages {_provider_label(p)} et gagne des points."
-                ),
-            }
-
-    if focus and focus.get("kind") == "iframe_provider":
-        p = _safe_str(focus.get("provider")).strip().lower()
-        if p:
-            is_best = p in {"timewall"}
-            return {
-                "kind": "info",
-                "title": "Nouvelles offres disponibles",
-                "body": (
-                    f"Les meilleurs sondages sont sur {_provider_label(p)}. Va voir maintenant et gagne des points."
-                    if is_best
-                    else f"Découvre les offres via {_provider_label(p)} et gagne des points."
-                ),
-            }
-
-    target = payload.get("target")
-    if isinstance(target, dict):
-        t_type = _safe_str(target.get("type")).strip().lower()
-        t_title = _safe_str(target.get("title")).strip()
-        t_desc = _safe_str(target.get("description")).strip()
-        t_points = safe_int(target.get("points"), 0)
-        if t_type == "offer" and t_title:
-            body = (t_desc or t_title).replace("\n", " ").strip()
-            if len(body) > 400:
-                body = body[:397] + "..."
-            points_bit = f" • Gagne {t_points} Points" if t_points > 0 else ""
-            title_tpl = _stable_choice(
-                f"{user_id}:notif:offer:title:{t_title}",
-                [
-                    "Offre recommandée : {t}",
-                    "À ne pas rater : {t}",
-                    "Bon plan du moment : {t}",
-                    "Défi rapide : {t}",
-                    "Gros gain possible : {t}",
-                    "Suggestion du jour : {t}",
-                ],
-            )
-            body_tpl = _stable_choice(
-                f"{user_id}:notif:offer:body:{t_title}:{t_points}",
-                [
-                    "{d}{p} • Lance-la maintenant",
-                    "{d}{p} • Objectif: valider et encaisser",
-                    "{d}{p} • Prêt à booster tes points ?",
-                    "{d}{p} • Clique, complète, récupère tes points",
-                    "{d}{p} • Plus tu avances, plus tu gagnes",
-                ],
-            )
-            resolved_title = (title_tpl or "Offre recommandée : {t}").format(t=t_title).strip()
-            resolved_body = (body_tpl or "{d}{p}").format(d=body, p=points_bit).strip()
-            return {"kind": "success", "title": resolved_title, "body": resolved_body}
-        if t_type == "survey":
-            title = t_title or "Sondage"
-            body = (t_desc or title).replace("\n", " ").strip()
-            if len(body) > 400:
-                body = body[:397] + "..."
-            points_bit = f" • Gagne {t_points} Points" if t_points > 0 else ""
-            title_tpl = _stable_choice(
-                f"{user_id}:notif:survey:title:{title}",
-                [
-                    "Sondage recommandé : {t}",
-                    "Sondage rapide : {t}",
-                    "À faire aujourd’hui : {t}",
-                    "Bonus sondage : {t}",
-                    "Suggestion : {t}",
-                ],
-            )
-            body_tpl = _stable_choice(
-                f"{user_id}:notif:survey:body:{title}:{t_points}",
-                [
-                    "{d}{p} • Réponds et gagne",
-                    "{d}{p} • Quelques minutes, des points",
-                    "{d}{p} • Profil complet = plus de sondages",
-                    "{d}{p} • Fais-le maintenant",
-                ],
-            )
-            resolved_title = (title_tpl or "Sondage recommandé : {t}").format(t=title).strip()
-            resolved_body = (body_tpl or "{d}{p}").format(d=body, p=points_bit).strip()
-            return {"kind": "success", "title": resolved_title, "body": resolved_body}
-
-    if reason == "survey-heavy":
-        body = f"Priorité: {', '.join([s.upper() for s in top_surveys])}." if top_surveys else "On a repéré que tu préfères les sondages en ce moment."
-        return {"kind": "info", "title": "Sondages recommandés aujourd’hui", "body": body}
-
-    if reason == "offer-heavy":
-        if top_offers:
-            body_tpl = _stable_choice(
-                f"{user_id}:notif:offer-heavy:{top_offers[0].get('offer_id')}",
-                [
-                    "À tester aujourd’hui: {items}",
-                    "Deux offres à gros potentiel: {items}",
-                    "Objectif du jour: {items}",
-                    "Sélection du moment: {items}",
-                ],
-            )
-            items_txt = " • ".join([f"{o.get('title')} (+{o.get('payout_points')})" for o in top_offers if _safe_str(o.get("title")).strip()])
-            body = (body_tpl or "{items}").format(items=items_txt).strip()
-        else:
-            body = "On a repéré que tu préfères les offres en ce moment."
-        title_tpl = _stable_choice(
-            f"{user_id}:notif:offer-heavy:title",
-            ["Offres recommandées", "Suggestions d’offres", "Offres du moment", "Bonnes offres à faire"],
-        )
-        return {"kind": "success", "title": title_tpl or "Offres recommandées", "body": body or "Offres recommandées aujourd’hui."}
-
-    bits: list[str] = []
-    if top_surveys[:1]:
-        bits.append(f"Sondage: {top_surveys[0].upper()}")
-    if top_offers[:1]:
-        o = top_offers[0]
-        title = _safe_str(o.get("title")).strip()
-        pts = safe_int(o.get("payout_points"), 0)
-        if title:
-            bits.append(f"Offre: {title} (+{pts})" if pts else f"Offre: {title}")
-    if top_offerwalls[:1]:
-        bits.append(f"Offerwall: {top_offerwalls[0].upper()}")
-    if top_iframes[:1]:
-        bits.append(f"Iframe: {top_iframes[0].upper()}")
-    return {
-        "kind": "info",
-        "title": "Suggestions personnalisées",
-        "body": " • ".join(bits) or "Va voir tes offres et sondages recommandés.",
-    }
-
-
-def _generate_notification_message_llm(payload: dict) -> dict | None:
-    personalization = payload.get("personalization")
-    if not isinstance(personalization, dict):
-        personalization = {}
-    mix = personalization.get("mix")
-    if not isinstance(mix, dict):
-        mix = {}
-    reason = _safe_str(mix.get("reason")).strip() or "balanced"
-
-    providers = personalization.get("providers")
-    if not isinstance(providers, dict):
-        providers = {}
-    top_surveys = [p for p in _pick_top_providers((providers.get("surveys") or []), 6) if _safe_str(p).strip().lower() in ACTIVE_SURVEY_PROVIDERS][:2]
-    top_offerwalls = _pick_top_providers((providers.get("offerwalls") or []), 1)
-    top_iframes = _pick_top_providers((providers.get("iframes") or []), 1)
-    top_offers = _pick_top_offers((personalization.get("offers") or []), 2)
-
-    action_url = _safe_str(payload.get("action_url")).strip()
-    target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
-    explore = payload.get("explore") if isinstance(payload.get("explore"), dict) else {}
-    focus = _notif_focus_from_action_url(action_url)
-
-    sys_prompt = (
-        "Tu écris une notification pour une app de rewards (points, offres, sondages). "
-        "Langue: français. Ton: direct et motivant. "
-        "Réponds UNIQUEMENT en JSON valide, sans texte autour."
-    )
-    if focus and focus.get("kind") == "survey_provider":
-        p = _safe_str(focus.get("provider")).strip().lower()
-        if p in ACTIVE_SURVEY_PROVIDERS:
-            sys_prompt += (
-                f" IMPORTANT: tu dois parler UNIQUEMENT du prestataire {_provider_label(p)}. "
-                "Ne cite aucun autre prestataire, aucun offerwall, aucun iframe, aucun nom d’offre."
-            )
-    if focus and focus.get("kind") == "iframe_provider":
-        p = _safe_str(focus.get("provider")).strip().lower()
-        if p:
-            sys_prompt += (
-                f" IMPORTANT: tu dois parler UNIQUEMENT de {_provider_label(p)}. "
-                "Ne cite aucun autre prestataire, aucun mur de sondages, aucun nom d’offre."
-            )
-    user_prompt = (
-        "Génère un message de notification personnalisé pour l'utilisateur.\n"
-        "Contraintes:\n"
-        "- JSON attendu: {\"kind\":\"info|success\",\"title\":\"...\",\"body\":\"...\"}\n"
-        "- title: court (< 60 chars)\n"
-        "- body: court (< 140 chars)\n"
-        "- pas d'emoji\n"
-        "- pas de guillemets inutiles\n\n"
-        f"Décision (reason): {reason}\n"
-        f"Top surveys: {', '.join(top_surveys) if top_surveys else 'none'}\n"
-        f"Top offers: {', '.join([_safe_str(o.get('title')) for o in top_offers if _safe_str(o.get('title')).strip()]) or 'none'}\n"
-        f"Top offerwalls: {', '.join(top_offerwalls) if top_offerwalls else 'none'}\n"
-        f"Top iframes: {', '.join(top_iframes) if top_iframes else 'none'}\n"
-        f"Explore survey_provider: {_safe_str(explore.get('survey_provider')).strip() if _safe_str(explore.get('survey_provider')).strip().lower() in ACTIVE_SURVEY_PROVIDERS else ''}\n"
-        f"Explore offer_provider: {_safe_str(explore.get('offer_provider')).strip()}\n"
-        f"Target type: {_safe_str(target.get('type')).strip()}\n"
-        f"Target title: {_safe_str(target.get('title')).strip()}\n"
-        f"Target points: {safe_int(target.get('points'), 0)}\n"
-        f"Action URL: {action_url}\n"
-    )
-
-    llm = _chat_llm(system_prompt=sys_prompt, user_prompt=user_prompt, max_tokens=180, temperature=0.7)
-    if not llm:
-        return None
-
-    obj = _extract_first_json_object(_safe_str(llm.get("content")))
-    if not obj:
-        return None
-
-    kind = _safe_str(obj.get("kind")).strip().lower()
-    if kind not in {"info", "success", "warning", "error"}:
-        kind = "info"
-    title = _safe_str(obj.get("title")).strip()
-    body = _safe_str(obj.get("body")).strip()
-    if not title or not body:
-        return None
-    if len(title) > 80:
-        title = title[:80].rstrip()
-    if len(body) > 220:
-        body = body[:220].rstrip()
-    return {"kind": kind, "title": title, "body": body, "source": _safe_str(llm.get("source")), "model": _safe_str(llm.get("model"))}
-
-
-def normalize_provider(value: str | None) -> str | None:
-    s = _safe_str(value).strip().lower()
-    if not s:
-        return None
-    aliases = {
-        "cpx_research": "cpx",
-        "cpxresearch": "cpx",
-        "cpx-research": "cpx",
-        "rapido_reach": "rapidoreach",
-        "rapido-reach": "rapidoreach",
-        "theorem_reach": "theoremreach",
-        "theorem-reach": "theoremreach",
-    }
-    s = aliases.get(s, s)
-    return s
-
 
 def _supabase_get_first_success(table: str, variants: list[dict], timeout_s: int = 20) -> list[dict]:
     last_error: Exception | None = None
@@ -1731,1066 +647,77 @@ def _supabase_get_first_success(table: str, variants: list[dict], timeout_s: int
     return []
 
 
-def _to_iso(dt) -> str:
-    try:
-        return dt.isoformat()
-    except Exception:
-        return str(dt)
+# --- LLM : Groq (API compatible OpenAI) -------------------------------------------------------------
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+GROQ_FALLBACK_MODELS = ["llama-3.1-8b-instant"]
 
 
-def _survey_provider_fallback(limit: int) -> list[dict]:
-    fallback = ["cpx", "rapidoreach", "theoremreach", "bitlabs"]
-    items: list[dict] = []
-    for p in fallback[: max(0, int(limit))]:
-        items.append({"provider": p, "score": 0.5, "reason": "fallback", "entry": p})
-    return items
+def _groq_key() -> str:
+    return _safe_str(os.environ.get("GROQ_API_KEY")).strip()
 
 
-def _iframe_provider_fallback(limit: int) -> list[dict]:
-    fallback = ["theoremreach", "timewall", "bitcotasks"]
-    items: list[dict] = []
-    for p in fallback[: max(0, int(limit))]:
-        items.append({"provider": p, "score": 0.5, "reason": "fallback", "entry": p})
-    return items
+def _groq_models() -> list[str]:
+    primary = _safe_str(os.environ.get("GROQ_MODEL")).strip() or GROQ_DEFAULT_MODEL
+    out: list[str] = []
+    for m in [primary, *GROQ_FALLBACK_MODELS]:
+        if m and m not in out:
+            out.append(m)
+    return out
 
 
-def _offerwall_provider_fallback(limit: int) -> list[dict]:
-    fallback = ["revlum", "kiwiwall", "opinionuniverse", "notik"]
-    items: list[dict] = []
-    for p in fallback[: max(0, int(limit))]:
-        items.append({"provider": p, "score": 0.5, "reason": "fallback", "entry": p})
-    return items
+def _llm_status() -> dict:
+    # Volontairement minimal : ni clé, ni longueur de clé, ni modèle.
+    return {"provider": "groq", "configured": bool(_groq_key())}
 
 
-def _normalize_offerwall_provider(value: str | None) -> str | None:
-    s = _safe_str(value).strip().lower()
-    if not s:
-        return None
-    aliases = {
-        "kiwi": "kiwiwall",
-        "kiwi-wall": "kiwiwall",
-        "kiwi_wall": "kiwiwall",
-        "rev": "revlum",
-        "rev-lum": "revlum",
-        "rev_lum": "revlum",
-        "opinion": "opinionuniverse",
-        "opinion-universe": "opinionuniverse",
-        "opinion_universe": "opinionuniverse",
-    }
-    s = aliases.get(s, s)
-    if s in {"revlum", "kiwiwall", "opinionuniverse", "notik", "mylead", "wannads"}:
-        return s
-    if "revlum" in s:
-        return "revlum"
-    if "kiwi" in s:
-        return "kiwiwall"
-    if "opinion" in s:
-        return "opinionuniverse"
-    if "notik" in s:
-        return "notik"
-    if "mylead" in s:
-        return "mylead"
-    if "wannads" in s:
-        return "wannads"
-    return None
-
-
-def _compute_offerwall_provider_recommendations(user_id: str, limit: int = 3, device: str | None = None) -> list[dict]:
-    from datetime import datetime, timedelta, timezone
-
-    try:
-        limit_int = max(1, safe_int(limit, 3))
-    except Exception:
-        limit_int = 3
-
-    candidates = {"revlum", "kiwiwall", "opinionuniverse", "notik"}
-    now = datetime.now(timezone.utc)
-    since_impressions = _to_iso(now - timedelta(days=30))
-    since_history = _to_iso(now - timedelta(days=60))
-    effective_device = _normalize_device(device)
-    desired_platform = (
-        "Android"
-        if effective_device == "android"
-        else ("iOS" if effective_device == "ios" else ("Desktop" if effective_device == "desktop" else None))
-    )
-
-    behavior_counts: dict[str, int] = {}
-    try:
-        rows = _supabase_get_first_success(
-            "mobile_impressions",
-            variants=[
-                {
-                    "select": "provider,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_impressions}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "provider,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_impressions}",
-                    "limit": "2000",
-                },
-                {"select": "provider", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            p = _normalize_offerwall_provider(r.get("provider"))
-            if not p or p not in candidates:
-                continue
-            behavior_counts[p] = behavior_counts.get(p, 0) + 1
-    except Exception:
-        behavior_counts = {}
-
-    max_behavior = max(behavior_counts.values()) if behavior_counts else 0
-
-    completed_counts: dict[str, int] = {}
-    try:
-        tx_rows = _supabase_get_first_success(
-            "transaction_offers",
-            variants=[
-                {
-                    "select": "status,provider,type,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "status,provider,type,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "limit": "2000",
-                },
-                {"select": "status,provider,type", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        for r in tx_rows:
-            if not isinstance(r, dict):
-                continue
-            if safe_int(r.get("status"), -1) != 1:
-                continue
-            provider_raw = r.get("provider")
-            type_raw = r.get("type")
-            p = _normalize_offerwall_provider(provider_raw) or _normalize_offerwall_provider(type_raw)
-            if not p or p not in candidates:
-                continue
-            completed_counts[p] = completed_counts.get(p, 0) + 1
-    except Exception:
-        completed_counts = {}
-
-    max_completed = max(completed_counts.values()) if completed_counts else 0
-
-    device_counts: dict[str, int] = {}
-    if desired_platform:
-        try:
-            tracking_rows = _supabase_get_first_success(
-                "offer_tracking",
-                variants=[
-                    {
-                        "select": "metadata,created_at",
-                        "user_id": f"eq.{user_id}",
-                        "action_type": "eq.click",
-                        "created_at": f"gte.{since_history}",
-                        "order": "created_at.desc",
-                        "limit": "1500",
-                    },
-                    {
-                        "select": "metadata",
-                        "user_id": f"eq.{user_id}",
-                        "action_type": "eq.click",
-                        "created_at": f"gte.{since_history}",
-                        "limit": "1500",
-                    },
-                    {"select": "metadata", "user_id": f"eq.{user_id}", "action_type": "eq.click", "limit": "1500"},
-                ],
-                timeout_s=22,
-            )
-            for r in tracking_rows:
-                if not isinstance(r, dict):
-                    continue
-                meta = r.get("metadata")
-                if not isinstance(meta, dict):
-                    continue
-                p = _normalize_offerwall_provider(meta.get("provider"))
-                if not p or p not in candidates:
-                    continue
-                plats_raw = meta.get("platforms")
-                plats = []
-                if isinstance(plats_raw, list):
-                    plats = [str(x) for x in plats_raw if x is not None]
-                if desired_platform in plats:
-                    device_counts[p] = device_counts.get(p, 0) + 1
-        except Exception:
-            device_counts = {}
-
-    max_device = max(device_counts.values()) if device_counts else 0
-
-    has_any_signal = bool(behavior_counts) or bool(completed_counts)
-    if not has_any_signal:
-        return _offerwall_provider_fallback(limit_int)
-
-    items: list[dict] = []
-    for p in sorted(candidates):
-        score_behavior = (behavior_counts.get(p, 0) / max_behavior) if max_behavior > 0 else 0.0
-        score_history = (completed_counts.get(p, 0) / max_completed) if max_completed > 0 else 0.0
-        score_device = (device_counts.get(p, 0) / max_device) if max_device > 0 else 0.0
-        score = clamp01(0.6 * float(score_behavior) + 0.3 * float(score_history) + 0.1 * float(score_device))
-
-        reason = "Recommandé"
-        if score_history > 0:
-            reason = f"Tu convertis bien sur {p}"
-        elif score_device > 0:
-            reason = f"Souvent utilisé sur {desired_platform}"
-        elif score_behavior > 0.2:
-            reason = f"Tu l’ouvres souvent ({p})"
-
-        items.append({"provider": p, "score": round(float(score), 4), "reason": reason, "entry": p})
-
-    items.sort(
-        key=lambda x: (
-            float(x.get("score", 0.0)),
-            completed_counts.get(_safe_str(x.get("provider")).strip().lower(), 0),
-            behavior_counts.get(_safe_str(x.get("provider")).strip().lower(), 0),
-        ),
-        reverse=True,
-    )
-    items = items[:limit_int]
-
-    if not items:
-        return _offerwall_provider_fallback(limit_int)
-    return items
-
-
-def _is_completed_status(value) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, bool):
-        return bool(value)
-    if isinstance(value, int):
-        return value == 1
-    if isinstance(value, float):
-        return int(value) == 1
-    s = _safe_str(value).strip().lower()
-    if not s:
-        return False
-    return s in {"completed", "approved", "paid", "success", "credited", "credit"}
-
-
-def _count_iframe_conversions(user_id: str, since_history: str) -> dict[str, int]:
-    counts: dict[str, int] = {"timewall": 0, "theoremreach": 0, "bitcotasks": 0}
-
-    try:
-        rows = _supabase_get_first_success(
-            "transaction_theoremreach",
-            variants=[
-                {
-                    "select": "status,created_at,reward_points",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "status,created_at,reward_points",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "limit": "2000",
-                },
-                {"select": "status", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        counts["theoremreach"] = sum(
-            1 for r in rows if isinstance(r, dict) and _is_completed_status(r.get("status"))
-        )
-    except Exception:
-        counts["theoremreach"] = 0
-
-    try:
-        rows = _supabase_get_first_success(
-            "transaction_bitcotasks",
-            variants=[
-                {
-                    "select": "status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "limit": "2000",
-                },
-                {"select": "status", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        counts["bitcotasks"] = sum(
-            1 for r in rows if isinstance(r, dict) and _is_completed_status(r.get("status"))
-        )
-    except Exception:
-        counts["bitcotasks"] = 0
-
-    try:
-        rows = _supabase_get_first_success(
-            "transaction_timewall",
-            variants=[
-                {
-                    "select": "type,created_at,status",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "type,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "limit": "2000",
-                },
-                {"select": "type", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        counts["timewall"] = sum(
-            1
-            for r in rows
-            if isinstance(r, dict)
-            and (
-                _is_completed_status(r.get("status"))
-                or _is_completed_status(r.get("type"))
-                or _safe_str(r.get("type")).strip().lower() in {"credit", "credited", "paid", "approved", "success"}
-            )
-        )
-    except Exception:
-        counts["timewall"] = 0
-
-    if counts["timewall"] <= 0:
-        try:
-            rows = _supabase_get_first_success(
-                "transaction_offers",
-                variants=[
-                    {
-                        "select": "status,provider,type,created_at",
-                        "user_id": f"eq.{user_id}",
-                        "provider": "ilike.*timewall*",
-                        "created_at": f"gte.{since_history}",
-                        "order": "created_at.desc",
-                        "limit": "2000",
-                    },
-                    {
-                        "select": "status,provider,type,created_at",
-                        "user_id": f"eq.{user_id}",
-                        "type": "ilike.*timewall*",
-                        "created_at": f"gte.{since_history}",
-                        "order": "created_at.desc",
-                        "limit": "2000",
-                    },
-                    {
-                        "select": "status,provider,type",
-                        "user_id": f"eq.{user_id}",
-                        "provider": "ilike.*timewall*",
-                        "limit": "2000",
-                    },
-                    {
-                        "select": "status,provider,type",
-                        "user_id": f"eq.{user_id}",
-                        "type": "ilike.*timewall*",
-                        "limit": "2000",
-                    },
-                ],
-                timeout_s=25,
-            )
-            counts["timewall"] = sum(1 for r in rows if isinstance(r, dict) and safe_int(r.get("status"), -1) == 1)
-        except Exception:
-            counts["timewall"] = 0
-
-    return counts
-
-
-def _compute_iframe_provider_recommendations(user_id: str, limit: int = 3) -> list[dict]:
-    from datetime import datetime, timedelta, timezone
-
-    try:
-        limit_int = max(1, safe_int(limit, 3))
-    except Exception:
-        limit_int = 3
-
-    candidates = {"timewall", "theoremreach", "bitcotasks", "bitlabs"}
-    ignored_behavior = {"page_load", "unknown"}
-
-    now = datetime.now(timezone.utc)
-    since_impressions = _to_iso(now - timedelta(days=30))
-    since_history = _to_iso(now - timedelta(days=60))
-
-    behavior_counts: dict[str, int] = {}
-    iframe_generic_count = 0
-    try:
-        impressions = _supabase_get_first_success(
-            "mobile_impressions",
-            variants=[
-                {
-                    "select": "provider,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_impressions}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "provider,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_impressions}",
-                    "limit": "2000",
-                },
-                {"select": "provider", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        for row in impressions:
-            if not isinstance(row, dict):
-                continue
-            p = normalize_provider(row.get("provider"))
-            if not p:
-                continue
-            if p in ignored_behavior:
-                continue
-            if p == "iframe":
-                iframe_generic_count += 1
-                continue
-            if p not in candidates:
-                continue
-            behavior_counts[p] = behavior_counts.get(p, 0) + 1
-    except Exception:
-        behavior_counts = {}
-        iframe_generic_count = 0
-
-    if behavior_counts.get("timewall", 0) <= 0 and iframe_generic_count > 0:
-        behavior_counts["timewall"] = iframe_generic_count
-
-    max_behavior = max(behavior_counts.values()) if behavior_counts else 0
-
-    conv_counts: dict[str, int] = {}
-    try:
-        conv_counts = _count_iframe_conversions(user_id=user_id, since_history=since_history)
-    except Exception:
-        conv_counts = {"timewall": 0, "theoremreach": 0, "bitcotasks": 0}
-
-    max_conv = max(conv_counts.values()) if conv_counts else 0
-
-    bonus = 0.0
-    try:
-        profile_rows = _supabase_get(
-            "profiles",
-            params={
-                "select": "profile_completion_percentage,preferred_survey_topics,max_survey_duration",
-                "id": f"eq.{user_id}",
-                "limit": "1",
-            },
-            timeout_s=20,
-        )
-        profile = profile_rows[0] if profile_rows else {}
-        completion_pct = safe_int(profile.get("profile_completion_percentage"), 100)
-        if completion_pct < 60:
-            bonus += 0.05
-        preferred_topics = profile.get("preferred_survey_topics")
-        has_topics = False
-        if isinstance(preferred_topics, list):
-            has_topics = len(preferred_topics) > 0
-        elif isinstance(preferred_topics, str):
-            has_topics = bool(preferred_topics.strip())
-        if has_topics:
-            bonus += 0.03
-    except Exception:
-        bonus = bonus
-
-    all_candidates = set(candidates).union(set(behavior_counts.keys())).union(set(conv_counts.keys()))
-    all_candidates.discard("iframe")
-    all_candidates.discard("unknown")
-    all_candidates.discard("page_load")
-
-    items: list[dict] = []
-    for provider in sorted(all_candidates):
-        if provider not in candidates:
-            continue
-        score_behavior = (behavior_counts.get(provider, 0) / max_behavior) if max_behavior > 0 else 0.0
-        score_conv = (conv_counts.get(provider, 0) / max_conv) if max_conv > 0 else 0.0
-
-        score = clamp01(0.60 * float(score_conv) + 0.35 * float(score_behavior) + float(bonus))
-
-        reason = "Découverte"
-        if score_conv > 0:
-            reason = f"Tu convertis bien sur {provider} (postback)"
-        elif score_behavior > 0.3:
-            reason = "Tu l’ouvres souvent, bon potentiel"
-
-        items.append({"provider": provider, "score": round(float(score), 4), "reason": reason, "entry": provider})
-
-    items.sort(
-        key=lambda x: (
-            float(x.get("score", 0.0)),
-            conv_counts.get(_safe_str(x.get("provider")).strip().lower(), 0),
-            behavior_counts.get(_safe_str(x.get("provider")).strip().lower(), 0),
-        ),
-        reverse=True,
-    )
-    items = items[:limit_int]
-
-    has_any_signal = bool(behavior_counts) or any((conv_counts or {}).values())
-    if not has_any_signal:
-        return _iframe_provider_fallback(limit_int)
-    if not items:
-        return _iframe_provider_fallback(limit_int)
-    return items
-
-
-def compute_user_mode(user_id: str) -> dict:
-    from datetime import datetime, timedelta, timezone
-
-    survey_providers = {"cpx", "rapidoreach", "theoremreach", "bitlabs", "opinionuniverse"}
-    ignored_providers = {"page_load", "iframe", "unknown", "adgem", "wannads"}
-
-    now = datetime.now(timezone.utc)
-    since_impressions = _to_iso(now - timedelta(days=30))
-    since_history = _to_iso(now - timedelta(days=60))
-
-    survey_impressions = 0
-    try:
-        impressions = _supabase_get_first_success(
-            "mobile_impressions",
-            variants=[
-                {
-                    "select": "provider,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_impressions}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "provider,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_impressions}",
-                    "limit": "2000",
-                },
-                {"select": "provider", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        counts: dict[str, int] = {}
-        for row in impressions:
-            if not isinstance(row, dict):
-                continue
-            p = normalize_provider(row.get("provider"))
-            if not p or p in ignored_providers:
-                continue
-            if p in survey_providers:
-                counts[p] = counts.get(p, 0) + 1
-        survey_impressions = sum(counts.values())
-    except Exception:
-        survey_impressions = 0
-
-    completed_surveys = 0
-    try:
-        tx_rows = _supabase_get_first_success(
-            "transaction_sondage",
-            variants=[
-                {
-                    "select": "status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "limit": "2000",
-                },
-                {"select": "status", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        completed_surveys = sum(1 for r in tx_rows if isinstance(r, dict) and safe_int(r.get("status"), -1) == 1)
-    except Exception:
-        completed_surveys = 0
-
-    clicked_offers = 0
-    completed_offers = 0
-    try:
-        offer_rows = _supabase_get_first_success(
-            "transaction_offers",
-            variants=[
-                {
-                    "select": "status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "limit": "2000",
-                },
-                {"select": "status", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        for r in offer_rows:
-            if not isinstance(r, dict):
-                continue
-            st = safe_int(r.get("status"), -1)
-            if st == 0:
-                clicked_offers += 1
-            elif st == 1:
-                completed_offers += 1
-    except Exception:
-        clicked_offers = 0
-        completed_offers = 0
-
-    survey_signal_raw = safe_int(survey_impressions, 0) + 10 * safe_int(completed_surveys, 0)
-    offer_signal_raw = safe_int(clicked_offers, 0) + 10 * safe_int(completed_offers, 0)
-    try:
-        iframe_completed = _count_iframe_conversions(user_id=user_id, since_history=since_history)
-        offer_signal_raw += 10 * safe_int(sum((iframe_completed or {}).values()), 0)
-    except Exception:
-        offer_signal_raw = offer_signal_raw
-
-    total = float(survey_signal_raw + offer_signal_raw)
-    if total <= 0:
-        survey_affinity = 0.5
-        offer_affinity = 0.5
-    else:
-        survey_affinity = float(survey_signal_raw) / total
-        offer_affinity = float(offer_signal_raw) / total
-
-    surveys_weight = clamp01(0.2 + 0.6 * float(survey_affinity))
-    offers_weight = clamp01(1.0 - float(surveys_weight))
-
-    reason = "balanced"
-    if survey_affinity >= 0.6:
-        reason = "survey-heavy"
-    elif survey_affinity <= 0.4:
-        reason = "offer-heavy"
-
-    return {
-        "survey_affinity": round(float(survey_affinity), 4),
-        "offer_affinity": round(float(offer_affinity), 4),
-        "surveys_weight": round(float(surveys_weight), 4),
-        "offers_weight": round(float(offers_weight), 4),
-        "reason": reason,
-    }
-
-
-def compute_mix(user_id: str) -> dict:
-    return compute_user_mode(user_id=user_id)
-
-
-def recommend_survey_providers(user_id: str, limit: int = 4, mix: dict | None = None) -> list[dict]:
-    from datetime import datetime, timedelta, timezone
-
-    try:
-        limit_int = max(1, safe_int(limit, 4))
-    except Exception:
-        limit_int = 4
-
-    ignored_providers = {"page_load", "iframe", "unknown"}
-    allowed_providers = {"cpx", "rapidoreach", "theoremreach", "bitlabs", "opinionuniverse"}
-    fast_providers = {"cpx", "bitlabs"}
-    fallback = ["cpx", "rapidoreach", "theoremreach", "bitlabs", "opinionuniverse"]
-
-    now = datetime.now(timezone.utc)
-    since_impressions = _to_iso(now - timedelta(days=30))
-    since_history = _to_iso(now - timedelta(days=60))
-
-    behavior_counts: dict[str, int] = {}
-    try:
-        impressions = _supabase_get_first_success(
-            "mobile_impressions",
-            variants=[
-                {
-                    "select": "provider,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_impressions}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "provider,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_impressions}",
-                    "limit": "2000",
-                },
-                {"select": "provider", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        for row in impressions:
-            if not isinstance(row, dict):
-                continue
-            p = normalize_provider(row.get("provider"))
-            if not p or p in ignored_providers:
-                continue
-            if p not in allowed_providers:
-                continue
-            behavior_counts[p] = behavior_counts.get(p, 0) + 1
-    except Exception:
-        behavior_counts = {}
-
-    max_behavior = max(behavior_counts.values()) if behavior_counts else 0
-
-    history_counts: dict[str, int] = {}
-    try:
-        tx_rows = _supabase_get_first_success(
-            "transaction_sondage",
-            variants=[
-                {
-                    "select": "provider,status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {
-                    "select": "provider,status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "limit": "2000",
-                },
-                {"select": "provider,status", "user_id": f"eq.{user_id}", "limit": "2000"},
-                {
-                    "select": "status,created_at",
-                    "user_id": f"eq.{user_id}",
-                    "created_at": f"gte.{since_history}",
-                    "order": "created_at.desc",
-                    "limit": "2000",
-                },
-                {"select": "status", "user_id": f"eq.{user_id}", "limit": "2000"},
-            ],
-            timeout_s=25,
-        )
-        for r in tx_rows:
-            if not isinstance(r, dict):
-                continue
-            if safe_int(r.get("status"), -1) != 1:
-                continue
-            provider_raw = r.get("provider")
-            p = normalize_provider(provider_raw)
-            if not p or p in ignored_providers:
-                continue
-            if p not in allowed_providers:
-                continue
-            history_counts[p] = history_counts.get(p, 0) + 1
-    except Exception:
-        history_counts = {}
-
-    max_history = max(history_counts.values()) if history_counts else 0
-
-    profile: dict = {}
-    try:
-        profile_rows = _supabase_get(
-            "profiles",
-            params={
-                "select": "profile_completion_percentage,max_survey_duration,preferred_survey_topics,survey_frequency,device_signup,country",
-                "id": f"eq.{user_id}",
-                "limit": "1",
-            },
-            timeout_s=20,
-        )
-        profile = profile_rows[0] if profile_rows else {}
-    except Exception:
-        profile = {}
-
-    completion_pct = safe_int(profile.get("profile_completion_percentage"), 100)
-    max_duration = safe_int(profile.get("max_survey_duration"), 9999)
-    preferred_topics = profile.get("preferred_survey_topics")
-    has_topics = False
-    if isinstance(preferred_topics, list):
-        has_topics = len(preferred_topics) > 0
-    elif isinstance(preferred_topics, str):
-        has_topics = bool(preferred_topics.strip())
-
-    base_bonus = 0.0
-    if completion_pct < 60:
-        base_bonus += 0.08
-    if has_topics:
-        base_bonus += 0.05
-
-    candidates = set(behavior_counts.keys()) | set(history_counts.keys()) | set(fallback)
-    candidates = {p for p in candidates if p and p not in ignored_providers}
-
-    has_any_signal = bool(behavior_counts) or bool(history_counts)
-    if not has_any_signal:
-        return _survey_provider_fallback(limit_int)
-
-    items: list[dict] = []
-    for provider in candidates:
-        score_behavior = (behavior_counts.get(provider, 0) / max_behavior) if max_behavior > 0 else 0.0
-        score_history = (history_counts.get(provider, 0) / max_history) if max_history > 0 else 0.0
-
-        fast_bonus = 0.05 if (max_duration <= 10 and provider in fast_providers) else 0.0
-        score = clamp01(0.75 * float(score_behavior) + 0.25 * float(score_history) + float(base_bonus) + float(fast_bonus))
-
-        reason = "Recommandé"
-        if score_history > 0:
-            reason = f"Tu complètes souvent sur {provider.upper()}"
-        elif score_behavior > 0.2:
-            reason = f"Tu l’ouvres souvent ({provider.upper()})"
-        elif fast_bonus > 0:
-            reason = "Sondages rapides"
-        elif base_bonus >= 0.08 and completion_pct < 60:
-            reason = "Améliore ton profil avec des sondages"
-
-        items.append({"provider": provider, "score": round(float(score), 4), "reason": reason, "entry": provider})
-
-    items.sort(
-        key=lambda x: (
-            float(x.get("score", 0.0)),
-            history_counts.get(_safe_str(x.get("provider")).strip().lower(), 0),
-            behavior_counts.get(_safe_str(x.get("provider")).strip().lower(), 0),
-        ),
-        reverse=True,
-    )
-    items = items[:limit_int]
-
-    if not items:
-        return _survey_provider_fallback(limit_int)
-
-    return items
-
-
-def recommend_offerwall_providers(user_id: str, limit: int = 3, mix: dict | None = None, device: str | None = None) -> list[dict]:
-    try:
-        return _compute_offerwall_provider_recommendations(user_id=user_id, limit=limit, device=device)
-    except Exception:
-        return _offerwall_provider_fallback(limit)
-
-
-def recommend_iframe_providers(user_id: str, limit: int = 3, mix: dict | None = None) -> list[dict]:
-    try:
-        return _compute_iframe_provider_recommendations(user_id=user_id, limit=limit)
-    except Exception:
-        return _iframe_provider_fallback(limit)
-
-
-def _compute_survey_provider_recommendations(user_id: str, limit: int = 4) -> list[dict]:
-    return recommend_survey_providers(user_id=user_id, limit=limit, mix=None)
-
-
-def _normalize_device(value: str | None) -> str | None:
-    if value is None:
-        return None
-    v = value.strip().lower()
-    return v if v else None
-
-
-def _is_device_compatible(offer_device_type: str | None, effective_device: str | None) -> bool:
-    if not effective_device:
-        return True
-
-    s = (offer_device_type or "").strip().lower()
-    if not s:
-        return True
-
-    if "all" in s or "any" in s or "mobile" in s:
-        return True
-
-    if "android" in s and effective_device == "android":
-        return True
-
-    if "ios" in s and effective_device == "ios":
-        return True
-
-    if "," in s:
-        parts = [p.strip() for p in s.split(",") if p.strip()]
-        if effective_device in parts:
-            return True
-
-    return s == effective_device
-
-
-def _bearer_token(request: Request) -> str:
-    auth = request.headers.get("authorization")
-    if not auth:
-        raise HTTPException(status_code=401, detail="Authorization manquante")
-    parts = auth.split()
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        raise HTTPException(status_code=401, detail="Authorization invalide")
-    token = parts[1].strip()
-    if not token:
-        raise HTTPException(status_code=401, detail="Token manquant")
-    return token
-
-
-def _require_user(request: Request) -> dict:
-    token = _bearer_token(request)
-    supabase_url = os.environ.get("SUPABASE_URL")
-    if not supabase_url:
-        raise HTTPException(status_code=500, detail="SUPABASE_URL manquant côté serveur")
-
-    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_ANON_KEY")
+def _chat_llm(system_prompt: str, user_prompt: str, max_tokens: int = 220, temperature: float = 0.8) -> dict | None:
+    key = _groq_key()
     if not key:
-        raise HTTPException(
-            status_code=500,
-            detail="SUPABASE_SERVICE_ROLE_KEY ou SUPABASE_ANON_KEY manquant côté serveur",
-        )
+        resources["last_llm_error"] = "LLM non configuré (définir GROQ_API_KEY)"
+        return None
 
-    auth_resp = requests.get(
-        f"{supabase_url.rstrip('/')}/auth/v1/user",
-        headers={"apikey": key, "Authorization": f"Bearer {token}"},
-        timeout=10,
-    )
-    if auth_resp.status_code != 200:
-        raise HTTPException(status_code=401, detail="Session invalide ou expirée")
-    user = auth_resp.json() or {}
-    user_id = user.get("id")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Session invalide (id absent)")
-
-    return user
-
-
-def _profile_role(user_id: str) -> str:
-    uid = _safe_str(user_id).strip()
-    if not uid:
-        return ""
-
-    try:
-        rows = _supabase_get_first_success(
-            "profiles",
-            variants=[
-                {"select": "role,is_admin", "id": f"eq.{uid}", "limit": "1"},
-                {"select": "role", "id": f"eq.{uid}", "limit": "1"},
-            ],
-            timeout_s=10,
-        )
-    except Exception:
-        return ""
-
-    profile = rows[0] if rows else {}
-    role = _safe_str(profile.get("role")).strip().lower()
-    if role:
-        return role
-    if profile.get("is_admin") is True:
-        return "admin"
-    return ""
-
-
-def _user_is_admin(user: dict) -> bool:
-    if not isinstance(user, dict):
-        return False
-
-    for metadata_key in ("app_metadata", "user_metadata"):
-        metadata = user.get(metadata_key)
-        if not isinstance(metadata, dict):
-            continue
-        role = _safe_str(metadata.get("role")).strip().lower()
-        if role == "admin" or metadata.get("is_admin") is True:
-            return True
-
-    user_id = _safe_str(user.get("id")).strip()
-    return _profile_role(user_id) == "admin"
-
-
-def _require_admin(request: Request) -> str:
-    user = _require_user(request)
-    user_id = _safe_str(user.get("id")).strip()
-    if not user_id or not _user_is_admin(user):
-        raise HTTPException(status_code=403, detail="Accès admin refusé")
-    return user_id
-
-
-def _validated_user_id(value: str, *, field_name: str = "user_id") -> str:
-    raw = _safe_str(value).strip()
-    try:
-        return str(uuid.UUID(raw))
-    except Exception:
-        raise HTTPException(status_code=400, detail=f"{field_name} invalide")
-
-
-def _resolve_recommendation_user(
-    request: Request,
-    requested_user_id: str | None = None,
-) -> dict:
-    """
-    Le JWT est toujours la source d'identité.
-
-    - Un utilisateur normal ne peut demander que ses propres recommandations.
-    - Un administrateur peut préciser un autre utilisateur, pour le support ou
-      le diagnostic, sans exposer la clé service_role au navigateur.
-    - Les anciennes routes /.../{user_id} restent compatibles, mais le path ne
-      fait plus foi sans contrôle d'autorisation.
-    """
-    user = _require_user(request)
-    actor_user_id = _validated_user_id(
-        _safe_str(user.get("id")),
-        field_name="utilisateur authentifié",
-    )
-    is_admin = _user_is_admin(user)
-
-    requested = _safe_str(requested_user_id).strip()
-    if not requested or requested.lower() in {"me", "self"}:
-        target_user_id = actor_user_id
-    else:
-        target_user_id = _validated_user_id(requested, field_name="target_user_id")
-
-    if target_user_id != actor_user_id and not is_admin:
-        raise HTTPException(
-            status_code=403,
-            detail="Tu ne peux demander que tes propres recommandations",
-        )
-
-    return {
-        "user": user,
-        "actor_user_id": actor_user_id,
-        "target_user_id": target_user_id,
-        "is_admin": is_admin,
-    }
-
-
-def _recommendation_rate_limit_per_minute() -> int:
-    raw = os.environ.get("IA_RECOMMENDATION_RATE_LIMIT_PER_MINUTE") or ""
-    try:
-        value = int(str(raw).strip())
-    except Exception:
-        value = 30
-    return max(5, min(value, 300))
-
-
-def _enforce_recommendation_rate_limit(actor_user_id: str, scope: str) -> None:
-    """Limiteur simple par instance, en complément du cache de personnalisation."""
-    now = monotonic()
-    window_s = 60.0
-    limit = _recommendation_rate_limit_per_minute()
-    key = f"{_safe_str(scope).strip().lower()}:{actor_user_id}"
-
-    lock = resources.setdefault("recommendation_rate_limit_lock", Lock())
-    buckets = resources.setdefault("recommendation_rate_limit", {})
-
-    with lock:
-        timestamps = [
-            float(ts)
-            for ts in (buckets.get(key) or [])
-            if now - float(ts) < window_s
-        ]
-        if len(timestamps) >= limit:
-            retry_after = max(1, int(window_s - (now - timestamps[0])))
-            raise HTTPException(
-                status_code=429,
-                detail="Trop de demandes de personnalisation",
-                headers={"Retry-After": str(retry_after)},
+    last_error = ""
+    for model in _groq_models():
+        try:
+            resp = requests.post(
+                GROQ_URL,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "max_tokens": int(max_tokens),
+                    "temperature": float(temperature),
+                    "stream": False,
+                },
+                timeout=30,
             )
-        timestamps.append(now)
-        buckets[key] = timestamps
+            if not resp.ok:
+                last_error = f"groq HTTP {resp.status_code}: {_safe_str(resp.text)[:200]}"
+                # Clé refusée : inutile d'essayer un autre modèle.
+                if resp.status_code in (401, 403):
+                    break
+                # Modèle retiré, limite atteinte ou panne passagère : on tente le modèle suivant.
+                continue
+            raw = resp.json() or {}
+            try:
+                content = _safe_str(((raw.get("choices") or [])[0] or {}).get("message", {}).get("content"))
+            except Exception:
+                content = ""
+            content = content.strip()
+            if not content:
+                last_error = "groq empty response"
+                continue
+            resources.pop("last_llm_error", None)
+            return {"content": content, "source": "groq", "model": model}
+        except Exception as e:
+            last_error = f"groq error: {e}"
+            continue
+    resources["last_llm_error"] = last_error or "groq: all models failed"
+    return None
 
 
 @asynccontextmanager
@@ -2811,12 +738,15 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 @app.get("/health")
 def health_check():
@@ -2825,8 +755,8 @@ def health_check():
         "version": SERVICE_VERSION,
         "startup_error": resources.get("startup_error"),
         "llm": _llm_status(),
-        "last_llm_error": resources.get("last_llm_error") or "",
     }
+
 
 @app.post("/translate")
 async def translate(request: Request):
@@ -2921,1553 +851,6 @@ async def translate(request: Request):
     if _is_translate_strict():
         raise HTTPException(status_code=503, detail={"error": "LLM unavailable or returned empty", "prepared": prepared, "llm_error": llm_err, "llm_status": _llm_status()})
     return {"translated": text, "source": "fallback", "model": "", "prepared": prepared, "reason": reason, "llm_error": llm_err}
-
-@app.post("/internal/notification-message")
-async def internal_notification_message(request: Request):
-    _require_internal_token(request)
-
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-
-    if not isinstance(body, dict):
-        body = {}
-
-    payload = {
-        "user_id": body.get("user_id"),
-        "personalization": body.get("personalization") if isinstance(body.get("personalization"), dict) else {},
-        "action_url": body.get("action_url"),
-        "target": body.get("target") if isinstance(body.get("target"), dict) else {},
-        "explore": body.get("explore") if isinstance(body.get("explore"), dict) else {},
-    }
-
-    try:
-        llm = _generate_notification_message_llm(payload)
-    except Exception:
-        llm = None
-
-    if llm and isinstance(llm, dict):
-        return {
-            "kind": _safe_str(llm.get("kind")).strip() or "info",
-            "title": _safe_str(llm.get("title")).strip(),
-            "body": _safe_str(llm.get("body")).strip(),
-            "source": _safe_str(llm.get("source")).strip(),
-            "model": _safe_str(llm.get("model")).strip(),
-        }
-
-    fallback = _fallback_notification_message(payload)
-    return {
-        "kind": _safe_str(fallback.get("kind")).strip() or "info",
-        "title": _safe_str(fallback.get("title")).strip(),
-        "body": _safe_str(fallback.get("body")).strip(),
-        "source": "fallback",
-        "model": "",
-    }
-
-@app.get("/llm-test")
-def llm_test():
-    try:
-        base_url = _safe_str(os.environ.get("OLLAMA_BASE_URL")).strip().rstrip("/") or "http://localhost:11434"
-        model = _safe_str(os.environ.get("OLLAMA_MODEL")).strip() or "llama3.1:8b"
-        response = requests.post(
-            f"{base_url}/api/generate",
-            json={
-                "model": model,
-                "prompt": "Réponds uniquement: OK",
-                "stream": False,
-                "keep_alive": "10m",
-                "options": {"num_predict": 20},
-            },
-            timeout=180,
-        )
-        response.raise_for_status()
-        data = response.json() or {}
-        return {"answer": data.get("response", ""), "model": model}
-    except requests.Timeout:
-        raise HTTPException(status_code=504, detail="Ollama request timed out")
-    except requests.RequestException as e:
-        raise HTTPException(status_code=500, detail=f"Error contacting Ollama: {str(e)}")
-
-
-def _fetch_all_ptc_offers(batch_size: int = 1000) -> list[dict]:
-    rest_url = resources["supabase_rest_url"]
-    headers = resources["supabase_headers"]
-
-    offers: list[dict] = []
-    offset = 0
-    while True:
-        params = {
-            "select": "id,title,description,category,device_type,points,is_active",
-            "is_active": "eq.true",
-            "limit": str(batch_size),
-            "offset": str(offset),
-        }
-        resp = requests.get(
-            f"{rest_url}/ptc_offers",
-            params=params,
-            headers=headers,
-            timeout=30,
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(f"Erreur Supabase ptc_offers: HTTP {resp.status_code} - {resp.text}")
-        batch = resp.json() or []
-        offers.extend(batch)
-        if len(batch) < batch_size:
-            break
-        offset += batch_size
-
-    return offers
-
-
-def _rebuild_index_from_supabase() -> int:
-    offers_raw = _fetch_all_ptc_offers()
-    if not offers_raw:
-        raise RuntimeError("Aucune offre active trouvée dans ptc_offers (is_active=true).")
-
-    meta: list[dict] = []
-    texts: list[str] = []
-    for o in offers_raw:
-        offer_id = o.get("id")
-        title = o.get("title") or ""
-        description = o.get("description") or ""
-        category = o.get("category") or ""
-        device_type = o.get("device_type") or ""
-        points = o.get("points") or 0
-
-        text = f"{title} {description} {category} {device_type} {points}"
-        texts.append(text.strip())
-        meta.append(
-            {
-                "offer_id": offer_id,
-                "title": title,
-                "points": points,
-                "category": category,
-                "device_type": device_type,
-            }
-        )
-
-    model = resources.get("model") or SentenceTransformer("all-MiniLM-L6-v2")
-    embeddings = model.encode(texts)
-    embeddings = np.asarray(embeddings, dtype=np.float32)
-    faiss.normalize_L2(embeddings)
-
-    d = int(embeddings.shape[1])
-    index = faiss.IndexFlatIP(d)
-    index.add(embeddings)
-
-    index_path = BASE_DIR / "offers.faiss"
-    meta_path = BASE_DIR / "offers_meta.pkl"
-
-    faiss.write_index(index, str(index_path))
-    with open(meta_path, "wb") as f:
-        pickle.dump(meta, f)
-
-    points_list = [o.get("points", 0) for o in meta if isinstance(o, dict)]
-    max_points = max(points_list) if points_list else 1
-
-    resources["index"] = index
-    resources["offers_meta"] = meta
-    resources["model"] = model
-    resources["max_points"] = max_points if max_points > 0 else 1
-    resources.pop("startup_error", None)
-
-    return len(meta)
-
-
-@app.get("/admin/monitoring")
-def admin_monitoring(request: Request):
-    _require_admin(request)
-
-    index_path = BASE_DIR / "offers.faiss"
-    meta_path = BASE_DIR / "offers_meta.pkl"
-
-    index_loaded = "index" in resources
-    meta_loaded = "offers_meta" in resources
-    model_loaded = "model" in resources
-    index_ntotal = int(resources["index"].ntotal) if index_loaded else 0
-    meta_count = len(resources.get("offers_meta", []) or []) if meta_loaded else 0
-
-    return {
-        "status": "ok",
-        "startup_error": resources.get("startup_error"),
-        "index_file_exists": index_path.exists(),
-        "meta_file_exists": meta_path.exists(),
-        "index_loaded": index_loaded,
-        "meta_loaded": meta_loaded,
-        "model_loaded": model_loaded,
-        "index_ntotal": index_ntotal,
-        "meta_count": meta_count,
-    }
-
-
-@app.post("/admin/reindex")
-def admin_reindex(request: Request):
-    _require_admin(request)
-    try:
-        count = _rebuild_index_from_supabase()
-        return {"status": "ok", "message": f"OK index offers créé: {count}", "count": count}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-RECOMMENDATION_ALGORITHM_VERSION = "giftplayz-curated-live-score-v1"
-
-
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _env_float(name: str, default: float, minimum: float, maximum: float) -> float:
-    raw = os.environ.get(name)
-    try:
-        value = float(str(raw).strip()) if raw is not None else float(default)
-    except Exception:
-        value = float(default)
-    return max(float(minimum), min(float(maximum), value))
-
-
-def _pg_in(values: list[str]) -> str:
-    cleaned: list[str] = []
-    for value in values:
-        item = _safe_str(value).strip()
-        if not item:
-            continue
-        cleaned.append(f'"{item.replace(chr(34), chr(34) * 2)}"')
-    return f"in.({','.join(cleaned)})" if cleaned else "in.()"
-
-
-def _parse_datetime(value) -> datetime | None:
-    raw = _safe_str(value).strip()
-    if not raw:
-        return None
-    try:
-        if raw.endswith("Z"):
-            raw = raw[:-1] + "+00:00"
-        parsed = datetime.fromisoformat(raw)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
-    except Exception:
-        return None
-
-
-def _canonical_offer_provider(value) -> str:
-    provider = normalize_provider(_safe_str(value)) or ""
-    aliases = {
-        "notikme": "notik",
-        "notik.me": "notik",
-        "kiwi": "kiwiwall",
-        "opinion_universe": "opinionuniverse",
-        "opinion-universe": "opinionuniverse",
-    }
-    return aliases.get(provider, provider)
-
-
-def _offer_id_aliases(provider: str, offer_id: str) -> set[str]:
-    provider_key = _canonical_offer_provider(provider)
-    raw = _safe_str(offer_id).strip()
-    if not raw:
-        return set()
-
-    try:
-        raw = requests.utils.unquote(raw)
-    except Exception:
-        pass
-
-    normalized = raw.split("?", 1)[0].split("#", 1)[0].strip().lower()
-    aliases: set[str] = {normalized}
-
-    known_prefixes = [
-        f"{provider_key}_" if provider_key else "",
-        "revlum_",
-        "kiwiwall_",
-        "notik_",
-        "opinionuniverse_",
-    ]
-    for prefix in known_prefixes:
-        if prefix and normalized.startswith(prefix):
-            without = normalized[len(prefix) :].strip()
-            if without:
-                aliases.add(without)
-
-    for candidate in list(aliases):
-        numeric_prefix = re.match(r"^(\d{3,})(?:-|_|$)", candidate)
-        if numeric_prefix:
-            aliases.add(numeric_prefix.group(1))
-
-    return {item for item in aliases if item}
-
-
-def _offer_identity_keys(provider: str, offer_id: str) -> set[str]:
-    provider_key = _canonical_offer_provider(provider)
-    if not provider_key:
-        return set()
-    return {f"{provider_key}:{alias}" for alias in _offer_id_aliases(provider_key, offer_id)}
-
-
-def _row_nested_dicts(row: dict) -> list[dict]:
-    output = [row] if isinstance(row, dict) else []
-    if not isinstance(row, dict):
-        return output
-    for key in ("metadata", "meta", "payload", "offer_payload", "raw_json", "offer"):
-        value = row.get(key)
-        if isinstance(value, dict):
-            output.append(value)
-    return output
-
-
-def _row_provider(row: dict) -> str:
-    for record in _row_nested_dicts(row):
-        for key in ("provider", "network", "source_provider"):
-            provider = _canonical_offer_provider(record.get(key))
-            if provider:
-                return provider
-    return ""
-
-
-def _row_offer_id(row: dict) -> str:
-    for record in _row_nested_dicts(row):
-        for key in ("offer_id", "offerId", "id", "campaign_id", "campaignId"):
-            value = _safe_str(record.get(key)).strip()
-            if value:
-                return value
-    return ""
-
-
-def _row_points(row: dict) -> int:
-    for record in _row_nested_dicts(row):
-        for key in ("total_points", "totalPoints", "points", "payout_points", "reward_points"):
-            points = safe_int(record.get(key), 0)
-            if points > 0:
-                return points
-    tasks = row.get("tasks") if isinstance(row, dict) else None
-    if isinstance(tasks, list):
-        total = sum(max(0, safe_int((task or {}).get("points"), 0)) for task in tasks if isinstance(task, dict))
-        if total > 0:
-            return total
-    return 0
-
-
-def _normalize_platform_name(value) -> str:
-    raw = _safe_str(value).strip().lower()
-    if raw in {"android", "google_play", "google play"}:
-        return "android"
-    if raw in {"ios", "iphone", "ipad", "apple"}:
-        return "ios"
-    if raw in {"desktop", "web", "pc", "windows", "mac", "macos"}:
-        return "desktop"
-    if raw in {"all", "any", "mobile"}:
-        return raw
-    return raw
-
-
-def _payload_platforms(payload: dict) -> set[str]:
-    platforms: set[str] = set()
-    if not isinstance(payload, dict):
-        return platforms
-    for key in ("platforms", "devices", "deviceTypes", "device_types"):
-        value = payload.get(key)
-        if isinstance(value, list):
-            platforms.update(_normalize_platform_name(item) for item in value if _safe_str(item).strip())
-        elif isinstance(value, str):
-            platforms.update(_normalize_platform_name(item) for item in re.split(r"[,|/]", value) if item.strip())
-    for key in ("platform", "device", "device_type", "deviceType"):
-        value = _normalize_platform_name(payload.get(key))
-        if value:
-            platforms.add(value)
-    return {item for item in platforms if item}
-
-
-def _device_compatibility_score(payload: dict, desired_device: str | None) -> float:
-    desired = _normalize_device(desired_device)
-    if not desired:
-        return 0.85
-    platforms = _payload_platforms(payload)
-    if not platforms:
-        return 0.70
-    if desired in platforms or "all" in platforms or (desired in {"android", "ios"} and "mobile" in platforms):
-        return 1.0
-    return 0.0
-
-
-def _country_compatibility_score(row: dict, country: str | None) -> float:
-    desired = _safe_str(country).strip().upper()
-    if not desired:
-        return 0.85
-
-    values: set[str] = set()
-    for record in _row_nested_dicts(row):
-        for key in ("country_code", "country", "countries", "geo", "geos"):
-            value = record.get(key)
-            if isinstance(value, list):
-                values.update(_safe_str(item).strip().upper() for item in value if _safe_str(item).strip())
-            elif isinstance(value, str):
-                values.update(item.strip().upper() for item in re.split(r"[,|/]", value) if item.strip())
-    values.discard("")
-    if not values or values.intersection({"ALL", "ANY", "GLOBAL", "WW"}):
-        return 0.75
-    return 1.0 if desired in values else 0.0
-
-
-def _recency_score(value) -> float:
-    parsed = _parse_datetime(value)
-    if not parsed:
-        return 0.35
-    age_hours = max(0.0, (datetime.now(timezone.utc) - parsed).total_seconds() / 3600.0)
-    if age_hours <= 1:
-        return 1.0
-    if age_hours <= 6:
-        return 0.95
-    if age_hours <= 24:
-        return 0.85
-    if age_hours <= 72:
-        return 0.65
-    if age_hours <= 168:
-        return 0.40
-    return 0.15
-
-
-def _load_curated_offer_candidates(device: str | None) -> list[dict]:
-    desired = _normalize_device(device)
-    if desired:
-        platform_values = ["all", desired]
-    else:
-        platform_values = ["all", "android", "ios", "desktop"]
-
-    variants = [
-        {
-            "select": "surface,platform,position,provider,offer_id,title,enabled,offer_payload,last_synced_at",
-            "surface": "eq.offres",
-            "enabled": "eq.true",
-            "platform": _pg_in(platform_values),
-            "order": "position.asc",
-            "limit": "500",
-        },
-        {
-            "select": "platform,position,provider,offer_id,title,enabled,offer_payload,last_synced_at",
-            "enabled": "eq.true",
-            "platform": _pg_in(platform_values),
-            "order": "position.asc",
-            "limit": "500",
-        },
-    ]
-
-    try:
-        rows = _supabase_get_first_success("offres_curated_offers", variants=variants, timeout_s=18)
-    except Exception:
-        return []
-
-    normalized: list[dict] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        provider = _canonical_offer_provider(row.get("provider"))
-        offer_id = _safe_str(row.get("offer_id")).strip()
-        platform = _normalize_platform_name(row.get("platform") or "all") or "all"
-        position = safe_int(row.get("position"), 999999)
-        if not provider or not offer_id:
-            continue
-        normalized.append(
-            {
-                "provider": provider,
-                "offer_id": offer_id,
-                "title": _safe_str(row.get("title")).strip(),
-                "position": position,
-                "platform": platform,
-                "offer_payload": row.get("offer_payload") if isinstance(row.get("offer_payload"), dict) else {},
-                "last_synced_at": row.get("last_synced_at"),
-            }
-        )
-
-    if desired:
-        by_position: dict[int, dict] = {}
-        for row in normalized:
-            current = by_position.get(row["position"])
-            if current is None or (current.get("platform") == "all" and row.get("platform") == desired):
-                by_position[row["position"]] = row
-        normalized = [by_position[key] for key in sorted(by_position)]
-
-    unique: list[dict] = []
-    seen: set[str] = set()
-    for row in sorted(normalized, key=lambda item: (safe_int(item.get("position"), 999999), item.get("provider", ""))):
-        primary_key = f"{row['provider']}:{_safe_str(row['offer_id']).strip().lower()}"
-        if primary_key in seen:
-            continue
-        seen.add(primary_key)
-        unique.append(row)
-    return unique
-
-
-def _load_live_catalog_rows(user_id: str) -> list[dict]:
-    now_iso = datetime.now(timezone.utc).isoformat()
-    variants = [
-        {
-            "select": "provider,offer_id,title,description,total_points,payload,platforms,country_code,device_scope,platform_filter,last_seen_at,expires_at,sort_order",
-            "user_id": f"eq.{user_id}",
-            "expires_at": f"gt.{now_iso}",
-            "order": "last_seen_at.desc",
-            "limit": "2500",
-        },
-        {
-            "select": "provider,offer_id,title,total_points,payload,last_seen_at,expires_at",
-            "user_id": f"eq.{user_id}",
-            "expires_at": f"gt.{now_iso}",
-            "order": "last_seen_at.desc",
-            "limit": "2500",
-        },
-    ]
-    try:
-        return _supabase_get_first_success("offres_user_catalog_cache", variants=variants, timeout_s=18)
-    except Exception:
-        return []
-
-
-def _status_kind(value) -> str:
-    raw = _safe_str(value).strip().lower()
-    if raw in {"1", "success", "completed", "complete", "approved", "credited", "paid", "confirmed"}:
-        return "success"
-    if raw in {"2", "reversal", "reversed", "chargeback", "rejected", "cancelled", "canceled", "failed", "invalid"}:
-        return "reversal"
-    if raw in {"0", "pending", "started", "clicked", "click", "in_progress", "processing"}:
-        return "started"
-    return "unknown"
-
-
-def _build_candidate_maps(candidates: list[dict]) -> tuple[dict[str, str], dict[str, set[str]]]:
-    provider_alias_map: dict[str, str] = {}
-    id_alias_map: dict[str, set[str]] = {}
-    for candidate in candidates:
-        canonical = candidate["candidate_key"]
-        provider = candidate["provider"]
-        offer_id = candidate["offer_id"]
-        for identity in _offer_identity_keys(provider, offer_id):
-            provider_alias_map[identity] = canonical
-        for alias in _offer_id_aliases(provider, offer_id):
-            id_alias_map.setdefault(alias, set()).add(canonical)
-    return provider_alias_map, id_alias_map
-
-
-def _resolve_candidate_key(
-    row: dict,
-    provider_alias_map: dict[str, str],
-    id_alias_map: dict[str, set[str]],
-) -> str | None:
-    provider = _row_provider(row)
-    offer_id = _row_offer_id(row)
-    if not offer_id:
-        return None
-    if provider:
-        for identity in _offer_identity_keys(provider, offer_id):
-            canonical = provider_alias_map.get(identity)
-            if canonical:
-                return canonical
-    found: set[str] = set()
-    for alias in _offer_id_aliases(provider, offer_id):
-        found.update(id_alias_map.get(alias) or set())
-    return next(iter(found)) if len(found) == 1 else None
-
-
-def _safe_query_rows(table: str, variants: list[dict], timeout_s: int = 18) -> list[dict]:
-    try:
-        return _supabase_get_first_success(table, variants=variants, timeout_s=timeout_s)
-    except Exception:
-        return []
-
-
-def _record_recommendation_decisions(
-    user_id: str,
-    run_id: str,
-    items: list[dict],
-    country: str | None,
-    device: str | None,
-) -> None:
-    if not items:
-        return
-    created_at = datetime.now(timezone.utc).isoformat()
-    payload = []
-    for rank, item in enumerate(items, start=1):
-        payload.append(
-            {
-                "run_id": run_id,
-                "user_id": user_id,
-                "provider": item.get("provider"),
-                "offer_id": item.get("offer_id"),
-                "rank": rank,
-                "selected": True,
-                "selection_type": item.get("selection_type", "exploitation"),
-                "score": item.get("score", 0.0),
-                "reason": item.get("reason", ""),
-                "score_components": item.get("score_components") or {},
-                "penalties": item.get("penalties") or {},
-                "context": {
-                    "country": _safe_str(country).strip().upper() or None,
-                    "device": _normalize_device(device),
-                    "catalog_confirmed": bool(item.get("catalog_confirmed")),
-                    "payout_points": safe_int(item.get("payout_points"), 0),
-                },
-                "algorithm_version": RECOMMENDATION_ALGORITHM_VERSION,
-                "created_at": created_at,
-            }
-        )
-    try:
-        _supabase_post("ai_recommendation_decisions", payload, timeout_s=12)
-    except Exception:
-        # La recommandation reste disponible même si la table d'audit n'est
-        # pas encore installée ou si l'écriture échoue temporairement.
-        pass
-
-
-def recommend_offers_internal(
-    user_id: str,
-    limit: int,
-    country: str | None = None,
-    device: str | None = None,
-    mix: dict | None = None,
-) -> list[dict]:
-    """
-    Pipeline GiftPlayz :
-      1. sélection administrateur ;
-      2. confirmation dans le catalogue live de l'utilisateur ;
-      3. exclusion des offres terminées ;
-      4. exclusions/pénalités qualité ;
-      5. score personnel et global ;
-      6. exploitation majoritaire + découverte contrôlée ;
-      7. journalisation de la décision.
-    """
-    limit_int = max(1, min(safe_int(limit, 6), 50))
-    target_country = _safe_str(country).strip().upper() or None
-    target_device = _normalize_device(device)
-
-    curated = _load_curated_offer_candidates(target_device)
-    if not curated:
-        return []
-
-    live_rows = _load_live_catalog_rows(user_id)
-    require_live = _env_bool("IA_RECOMMENDATION_REQUIRE_LIVE_CATALOG", True)
-
-    live_by_identity: dict[str, list[dict]] = {}
-    for row in live_rows:
-        if not isinstance(row, dict):
-            continue
-        provider = _row_provider(row)
-        offer_id = _row_offer_id(row)
-        if not provider or not offer_id:
-            continue
-        for identity in _offer_identity_keys(provider, offer_id):
-            live_by_identity.setdefault(identity, []).append(row)
-
-    candidates: list[dict] = []
-    for curated_row in curated:
-        provider = curated_row["provider"]
-        offer_id = curated_row["offer_id"]
-        matches: list[dict] = []
-        for identity in _offer_identity_keys(provider, offer_id):
-            matches.extend(live_by_identity.get(identity) or [])
-
-        # Dédupliquer les mêmes lignes retrouvées par plusieurs alias.
-        unique_matches: list[dict] = []
-        seen_match_signatures: set[str] = set()
-        for match in matches:
-            signature = f"{_row_provider(match)}:{_row_offer_id(match)}:{_safe_str(match.get('last_seen_at'))}"
-            if signature in seen_match_signatures:
-                continue
-            seen_match_signatures.add(signature)
-            unique_matches.append(match)
-
-        compatible_matches = []
-        for match in unique_matches:
-            payload = match.get("payload") if isinstance(match.get("payload"), dict) else {}
-            merged_for_context = {**payload, **match}
-            device_score = _device_compatibility_score(merged_for_context, target_device)
-            country_score = _country_compatibility_score(merged_for_context, target_country)
-            if device_score <= 0.0 or country_score <= 0.0:
-                continue
-            compatible_matches.append((match, payload, device_score, country_score))
-
-        compatible_matches.sort(
-            key=lambda item: (
-                _recency_score(item[0].get("last_seen_at")),
-                item[2],
-                item[3],
-            ),
-            reverse=True,
-        )
-
-        if compatible_matches:
-            live_row, live_payload, device_score, country_score = compatible_matches[0]
-            catalog_confirmed = True
-            payload = {**curated_row.get("offer_payload", {}), **live_payload}
-            title = _safe_str(live_row.get("title") or payload.get("title") or curated_row.get("title") or offer_id).strip()
-            payout_points = _row_points({**payload, **live_row})
-            last_seen_at = live_row.get("last_seen_at")
-        else:
-            if require_live:
-                continue
-            payload = curated_row.get("offer_payload") if isinstance(curated_row.get("offer_payload"), dict) else {}
-            device_score = _device_compatibility_score(payload, target_device)
-            country_score = _country_compatibility_score(payload, target_country)
-            if device_score <= 0.0 or country_score <= 0.0:
-                continue
-            catalog_confirmed = False
-            title = _safe_str(payload.get("title") or curated_row.get("title") or offer_id).strip()
-            payout_points = _row_points(payload)
-            last_seen_at = curated_row.get("last_synced_at")
-
-        candidate_key = f"{provider}:{_safe_str(offer_id).strip().lower()}"
-        candidates.append(
-            {
-                "candidate_key": candidate_key,
-                "provider": provider,
-                "offer_id": offer_id,
-                "title": title or offer_id,
-                "payout_points": max(0, payout_points),
-                "payload": payload,
-                "position": safe_int(curated_row.get("position"), 999999),
-                "catalog_confirmed": catalog_confirmed,
-                "device_compatibility": device_score,
-                "country_compatibility": country_score,
-                "last_seen_at": last_seen_at,
-                "last_synced_at": curated_row.get("last_synced_at"),
-            }
-        )
-
-    if not candidates:
-        return []
-
-    provider_alias_map, id_alias_map = _build_candidate_maps(candidates)
-    candidate_aliases: list[str] = []
-    for candidate in candidates:
-        candidate_aliases.extend(_offer_id_aliases(candidate["provider"], candidate["offer_id"]))
-    candidate_aliases = list(dict.fromkeys(item for item in candidate_aliases if item))[:500]
-
-    now = datetime.now(timezone.utc)
-    global_since = _to_iso(now - timedelta(days=90))
-    user_since = _to_iso(now - timedelta(days=365))
-
-    common_tx_select = "offer_id,offer_name,points,provider,country,created_at,status"
-    global_transactions = _safe_query_rows(
-        "transaction_offers",
-        variants=[
-            {
-                "select": common_tx_select,
-                "offer_id": _pg_in(candidate_aliases),
-                "created_at": f"gte.{global_since}",
-                "order": "created_at.desc",
-                "limit": "10000",
-            },
-            {
-                "select": "offer_id,points,provider,created_at,status",
-                "offer_id": _pg_in(candidate_aliases),
-                "created_at": f"gte.{global_since}",
-                "limit": "10000",
-            },
-        ],
-        timeout_s=22,
-    )
-    user_transactions = _safe_query_rows(
-        "transaction_offers",
-        variants=[
-            {
-                "select": common_tx_select,
-                "user_id": f"eq.{user_id}",
-                "offer_id": _pg_in(candidate_aliases),
-                "created_at": f"gte.{user_since}",
-                "order": "created_at.desc",
-                "limit": "5000",
-            },
-            {
-                "select": "offer_id,points,provider,created_at,status",
-                "user_id": f"eq.{user_id}",
-                "offer_id": _pg_in(candidate_aliases),
-                "limit": "5000",
-            },
-        ],
-        timeout_s=20,
-    )
-
-    tracking_select = "offer_id,user_id,action_type,status,metadata,created_at"
-    global_tracking = _safe_query_rows(
-        "offer_tracking",
-        variants=[
-            {
-                "select": tracking_select,
-                "offer_id": _pg_in(candidate_aliases),
-                "action_type": "eq.click",
-                "created_at": f"gte.{global_since}",
-                "order": "created_at.desc",
-                "limit": "10000",
-            },
-            {
-                "select": "offer_id,user_id,action_type,metadata,created_at",
-                "offer_id": _pg_in(candidate_aliases),
-                "created_at": f"gte.{global_since}",
-                "limit": "10000",
-            },
-        ],
-        timeout_s=22,
-    )
-    user_tracking = _safe_query_rows(
-        "offer_tracking",
-        variants=[
-            {
-                "select": tracking_select,
-                "user_id": f"eq.{user_id}",
-                "offer_id": _pg_in(candidate_aliases),
-                "created_at": f"gte.{user_since}",
-                "order": "created_at.desc",
-                "limit": "5000",
-            },
-            {
-                "select": "offer_id,user_id,action_type,metadata,created_at",
-                "user_id": f"eq.{user_id}",
-                "offer_id": _pg_in(candidate_aliases),
-                "limit": "5000",
-            },
-        ],
-        timeout_s=20,
-    )
-    tickets = _safe_query_rows(
-        "offer_tickets",
-        variants=[
-            {
-                "select": "offer_id,user_id,status,priority,created_at",
-                "offer_id": _pg_in(candidate_aliases),
-                "created_at": f"gte.{global_since}",
-                "order": "created_at.desc",
-                "limit": "5000",
-            },
-            {
-                "select": "offer_id,user_id,created_at",
-                "offer_id": _pg_in(candidate_aliases),
-                "limit": "5000",
-            },
-        ],
-        timeout_s=18,
-    )
-
-    metrics: dict[str, dict] = {
-        candidate["candidate_key"]: {
-            "global_clicks": 0,
-            "global_success": 0,
-            "global_reversals": 0,
-            "tickets": 0,
-            "personal_started": False,
-            "personal_completed": False,
-            "personal_ticket": False,
-        }
-        for candidate in candidates
-    }
-    provider_metrics: dict[str, dict] = {}
-
-    for row in global_transactions:
-        key = _resolve_candidate_key(row, provider_alias_map, id_alias_map)
-        if not key:
-            continue
-        kind = _status_kind(row.get("status"))
-        if kind == "success":
-            metrics[key]["global_success"] += 1
-        elif kind == "reversal":
-            metrics[key]["global_reversals"] += 1
-
-    for row in global_tracking:
-        key = _resolve_candidate_key(row, provider_alias_map, id_alias_map)
-        if not key:
-            continue
-        action = _safe_str(row.get("action_type")).strip().lower()
-        if not action or action == "click":
-            metrics[key]["global_clicks"] += 1
-
-    for row in tickets:
-        key = _resolve_candidate_key(row, provider_alias_map, id_alias_map)
-        if not key:
-            continue
-        metrics[key]["tickets"] += 1
-        if _safe_str(row.get("user_id")).strip() == user_id:
-            metrics[key]["personal_ticket"] = True
-
-    for row in user_transactions:
-        key = _resolve_candidate_key(row, provider_alias_map, id_alias_map)
-        if not key:
-            continue
-        provider = next((candidate["provider"] for candidate in candidates if candidate["candidate_key"] == key), "")
-        p_metrics = provider_metrics.setdefault(provider, {"clicks": 0, "success": 0})
-        kind = _status_kind(row.get("status"))
-        if kind == "success":
-            metrics[key]["personal_completed"] = True
-            p_metrics["success"] += 1
-        elif kind == "started":
-            metrics[key]["personal_started"] = True
-
-    for row in user_tracking:
-        key = _resolve_candidate_key(row, provider_alias_map, id_alias_map)
-        if not key:
-            continue
-        provider = next((candidate["provider"] for candidate in candidates if candidate["candidate_key"] == key), "")
-        p_metrics = provider_metrics.setdefault(provider, {"clicks": 0, "success": 0})
-        action = _safe_str(row.get("action_type")).strip().lower()
-        if not action or action == "click":
-            metrics[key]["personal_started"] = True
-            p_metrics["clicks"] += 1
-
-    max_payout_log = max((__import__("math").log1p(max(0, candidate["payout_points"])) for candidate in candidates), default=1.0) or 1.0
-    max_exposure = max(
-        (metrics[candidate["candidate_key"]]["global_clicks"] + metrics[candidate["candidate_key"]]["global_success"] for candidate in candidates),
-        default=1,
-    ) or 1
-
-    scored: list[dict] = []
-    for candidate in candidates:
-        key = candidate["candidate_key"]
-        metric = metrics[key]
-        if metric["personal_completed"]:
-            continue
-
-        clicks = int(metric["global_clicks"])
-        successes = int(metric["global_success"])
-        reversals = int(metric["global_reversals"])
-        ticket_count = int(metric["tickets"])
-
-        reversal_ratio = float(reversals) / float(max(1, successes + reversals))
-        ticket_ratio = float(ticket_count) / float(max(1, clicks, successes))
-        abandonment_ratio = float(max(0, clicks - successes)) / float(max(1, clicks))
-
-        # Exclusions qualité lorsque le volume est suffisamment significatif.
-        if reversals >= 3 and reversal_ratio >= 0.60:
-            continue
-        if ticket_count >= 5 and ticket_ratio >= 0.35:
-            continue
-
-        provider_stat = provider_metrics.get(candidate["provider"], {"clicks": 0, "success": 0})
-        p_clicks = int(provider_stat.get("clicks", 0))
-        p_success = int(provider_stat.get("success", 0))
-        if p_clicks <= 0 and p_success <= 0:
-            personal_provider_conversion = 0.50
-        else:
-            personal_provider_conversion = clamp01((p_success + 1.0) / (max(p_clicks, p_success) + 3.0))
-
-        if clicks <= 0 and successes <= 0:
-            global_conversion = 0.35
-        else:
-            global_conversion = clamp01((successes + 1.0) / (max(clicks, successes) + 5.0))
-
-        reliability = clamp01((successes + 2.0) / (successes + reversals + 4.0))
-        payout_score = clamp01(__import__("math").log1p(max(0, candidate["payout_points"])) / max_payout_log)
-        compatibility = clamp01((candidate["device_compatibility"] + candidate["country_compatibility"]) / 2.0)
-        recency = _recency_score(candidate.get("last_seen_at") or candidate.get("last_synced_at"))
-        exposure = float(clicks + successes) / float(max_exposure)
-        discovery = clamp01(1.0 - exposure)
-
-        components = {
-            "personal_provider_conversion": round(personal_provider_conversion, 4),
-            "global_offer_conversion": round(global_conversion, 4),
-            "credit_reliability": round(reliability, 4),
-            "payout": round(payout_score, 4),
-            "country_device_compatibility": round(compatibility, 4),
-            "live_recency": round(recency, 4),
-            "discovery": round(discovery, 4),
-        }
-
-        weighted_score = (
-            0.25 * personal_provider_conversion
-            + 0.20 * global_conversion
-            + 0.15 * reliability
-            + 0.15 * payout_score
-            + 0.10 * compatibility
-            + 0.10 * recency
-            + 0.05 * discovery
-        )
-
-        penalties = {
-            "reversal": round(min(0.20, reversal_ratio * 0.25), 4),
-            "tickets": round(min(0.15, ticket_ratio * 0.20), 4),
-            "clicks_without_conversion": round(min(0.10, abandonment_ratio * 0.10), 4),
-            "already_started": 0.08 if metric["personal_started"] else 0.0,
-            "personal_ticket": 0.07 if metric["personal_ticket"] else 0.0,
-            "catalog_unconfirmed": 0.30 if not candidate["catalog_confirmed"] else 0.0,
-        }
-        total_penalty = sum(float(value) for value in penalties.values())
-        final_score = clamp01(weighted_score - total_penalty)
-
-        explanation: list[str] = []
-        if personal_provider_conversion >= 0.65:
-            explanation.append("Ce prestataire te réussit")
-        if global_conversion >= 0.55:
-            explanation.append("Bon taux de conversion global")
-        if reliability >= 0.75:
-            explanation.append("Créditation fiable")
-        if payout_score >= 0.75:
-            explanation.append("Récompense élevée")
-        if discovery >= 0.80:
-            explanation.append("Offre à découvrir")
-        if metric["personal_started"]:
-            explanation.append("Déjà commencée : score réduit")
-        if ticket_count > 0 or reversals > 0:
-            explanation.append("Qualité ajustée selon les incidents")
-        if not explanation:
-            explanation.append("Compatible avec ton profil et ton appareil")
-
-        scored.append(
-            {
-                "offer_id": candidate["offer_id"],
-                "provider": candidate["provider"],
-                "title": candidate["title"],
-                "payout_points": candidate["payout_points"],
-                "score": round(final_score, 4),
-                "reason": " • ".join(explanation[:2]),
-                "explanation": explanation,
-                "score_components": components,
-                "penalties": penalties,
-                "catalog_confirmed": candidate["catalog_confirmed"],
-                "admin_position": candidate["position"],
-            }
-        )
-
-    if not scored:
-        return []
-
-    scored.sort(
-        key=lambda item: (
-            float(item.get("score", 0.0)),
-            safe_int(item.get("payout_points"), 0),
-            -safe_int(item.get("admin_position"), 999999),
-        ),
-        reverse=True,
-    )
-
-    target_count = min(limit_int, len(scored))
-    exploration_rate = _env_float("IA_RECOMMENDATION_EXPLORATION_RATE", 0.15, 0.0, 0.35)
-    exploration_count = int(round(target_count * exploration_rate))
-    if target_count >= 6 and exploration_rate > 0 and exploration_count < 1:
-        exploration_count = 1
-    exploration_count = min(exploration_count, max(0, target_count - 1))
-    exploitation_count = target_count - exploration_count
-
-    selected = []
-    for item in scored[:exploitation_count]:
-        item = dict(item)
-        item["selection_type"] = "exploitation"
-        selected.append(item)
-
-    remaining = [dict(item) for item in scored[exploitation_count:]]
-    day_key = now.strftime("%Y-%m-%d")
-    seed = int(hashlib.sha256(f"{user_id}:{day_key}:discovery".encode("utf-8")).hexdigest()[:16], 16)
-    rng = random.Random(seed)
-    rng.shuffle(remaining)
-    remaining.sort(
-        key=lambda item: (
-            float((item.get("score_components") or {}).get("discovery", 0.0)),
-            float(item.get("score", 0.0)),
-        ),
-        reverse=True,
-    )
-    for item in remaining[:exploration_count]:
-        item["selection_type"] = "exploration"
-        selected.append(item)
-
-    run_id = str(uuid.uuid4())
-    for rank, item in enumerate(selected, start=1):
-        item["rank"] = rank
-        item["recommendation_run_id"] = run_id
-        item["algorithm_version"] = RECOMMENDATION_ALGORITHM_VERSION
-
-    _record_recommendation_decisions(
-        user_id=user_id,
-        run_id=run_id,
-        items=selected,
-        country=target_country,
-        device=target_device,
-    )
-    return selected
-
-
-def _recommendations_payload(
-    user_id: str,
-    limit: int,
-    country: str | None,
-    device: str | None,
-) -> dict:
-    startup_error = resources.get("startup_error")
-    if startup_error:
-        raise HTTPException(status_code=500, detail=startup_error)
-
-    try:
-        mix = compute_mix(user_id=user_id)
-    except Exception:
-        mix = {
-            "survey_affinity": 0.5,
-            "offer_affinity": 0.5,
-            "surveys_weight": 0.5,
-            "offers_weight": 0.5,
-            "reason": "balanced",
-        }
-
-    limit_int = max(1, min(safe_int(limit, 10), 50))
-    surveys_weight = float(mix.get("surveys_weight", 0.5))
-    offers_weight = float(mix.get("offers_weight", 0.5))
-    offers_limit = max(3, int(round(float(limit_int) * offers_weight)))
-    surveys_limit = max(1, min(4, int(round(4.0 * surveys_weight))))
-
-    try:
-        items = recommend_offers_internal(
-            user_id=user_id,
-            limit=offers_limit,
-            device=device,
-            country=country,
-            mix=mix,
-        )
-    except Exception:
-        items = []
-
-    try:
-        surveys = recommend_survey_providers(user_id=user_id, limit=surveys_limit, mix=mix)
-    except Exception:
-        surveys = _survey_provider_fallback(surveys_limit)
-
-    try:
-        iframes = recommend_iframe_providers(user_id=user_id, limit=3, mix=mix)
-    except Exception:
-        iframes = _iframe_provider_fallback(3)
-
-    return {
-        "user_id": user_id,
-        "items": items,
-        "surveys": surveys,
-        "iframes": iframes,
-        "mix": mix,
-        "algorithm_version": RECOMMENDATION_ALGORITHM_VERSION,
-    }
-
-
-def _personalization_payload(
-    user_id: str,
-    limit: int,
-    country: str | None,
-    device: str | None,
-) -> dict:
-    startup_error = resources.get("startup_error")
-    limit_int = max(1, min(safe_int(limit, 10), 50))
-    cache_key = _personalization_cache_key(
-        user_id=user_id,
-        limit_int=limit_int,
-        country=country,
-        device=device,
-    )
-    cached = _personalization_cache_get(cache_key)
-    if cached:
-        return cached
-
-    try:
-        mix = compute_mix(user_id=user_id)
-    except Exception:
-        mix = {
-            "survey_affinity": 0.5,
-            "offer_affinity": 0.5,
-            "surveys_weight": 0.5,
-            "offers_weight": 0.5,
-            "reason": "balanced",
-        }
-
-    offers_weight = float(mix.get("offers_weight", 0.5))
-    surveys_weight = float(mix.get("surveys_weight", 0.5))
-    offers_limit = max(3, int(round(float(limit_int) * offers_weight)))
-    surveys_limit = max(2, int(round(4.0 * surveys_weight)))
-
-    offers: list[dict] = []
-    if not startup_error:
-        try:
-            offers = recommend_offers_internal(
-                user_id=user_id,
-                limit=offers_limit,
-                device=device,
-                country=country,
-                mix=mix,
-            )
-        except Exception:
-            offers = []
-
-    try:
-        now = datetime.now(timezone.utc)
-        month_key = now.strftime("%Y-%m")
-        digest = int(hashlib.sha256(f"{user_id}:{month_key}:offer-push".encode("utf-8")).hexdigest()[:12], 16)
-        push_days = {min(28, 3 + (digest % 6)), min(28, 17 + ((digest // 7) % 6))}
-        if offers and now.day in push_days:
-            mix = dict(mix or {})
-            mix["reason"] = "offer-heavy"
-            mix["offers_weight"] = max(0.75, float(mix.get("offers_weight", 0.5)))
-            mix["surveys_weight"] = min(0.25, float(mix.get("surveys_weight", 0.5)))
-    except Exception:
-        pass
-
-    try:
-        surveys = recommend_survey_providers(user_id=user_id, limit=surveys_limit, mix=mix)
-    except Exception:
-        surveys = _survey_provider_fallback(surveys_limit)
-    try:
-        offerwalls = recommend_offerwall_providers(user_id=user_id, limit=3, mix=mix, device=device)
-    except Exception:
-        offerwalls = _offerwall_provider_fallback(3)
-    try:
-        iframes = recommend_iframe_providers(user_id=user_id, limit=3, mix=mix)
-    except Exception:
-        iframes = _iframe_provider_fallback(3)
-
-    out = {
-        "user_id": user_id,
-        "mix": mix,
-        "providers": {
-            "surveys": surveys,
-            "offerwalls": offerwalls,
-            "iframes": iframes,
-        },
-        "offers": offers,
-        "recommendation_run_id": offers[0].get("recommendation_run_id") if offers else None,
-        "algorithm_version": RECOMMENDATION_ALGORITHM_VERSION,
-    }
-    _personalization_cache_set(cache_key, out)
-    return out
-
-
-@app.get("/recommendations")
-def get_my_recommendations(
-    request: Request,
-    limit: int = 10,
-    country: str | None = None,
-    device: str | None = None,
-    target_user_id: str | None = None,
-):
-    auth = _resolve_recommendation_user(request, target_user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "recommendations")
-    return _recommendations_payload(auth["target_user_id"], limit, country, device)
-
-
-@app.get("/personalization")
-def get_my_personalization(
-    request: Request,
-    limit: int = 10,
-    country: str | None = None,
-    device: str | None = None,
-    target_user_id: str | None = None,
-):
-    auth = _resolve_recommendation_user(request, target_user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "personalization")
-    return _personalization_payload(auth["target_user_id"], limit, country, device)
-
-
-@app.get("/survey-recommendations")
-def get_my_survey_recommendations(
-    request: Request,
-    limit: int = 4,
-    target_user_id: str | None = None,
-):
-    auth = _resolve_recommendation_user(request, target_user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "survey-recommendations")
-    try:
-        items = _compute_survey_provider_recommendations(user_id=auth["target_user_id"], limit=limit)
-    except Exception:
-        items = _survey_provider_fallback(limit)
-    return {"user_id": auth["target_user_id"], "items": items}
-
-
-@app.get("/iframe-recommendations")
-def get_my_iframe_recommendations(
-    request: Request,
-    limit: int = 3,
-    target_user_id: str | None = None,
-):
-    auth = _resolve_recommendation_user(request, target_user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "iframe-recommendations")
-    try:
-        items = _compute_iframe_provider_recommendations(user_id=auth["target_user_id"], limit=limit)
-    except Exception:
-        items = _iframe_provider_fallback(limit)
-    return {"user_id": auth["target_user_id"], "items": items}
-
-
-@app.get("/offerwall-provider-recommendations")
-def get_my_offerwall_provider_recommendations(
-    request: Request,
-    limit: int = 3,
-    device: str | None = None,
-    target_user_id: str | None = None,
-):
-    auth = _resolve_recommendation_user(request, target_user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "offerwall-recommendations")
-    try:
-        items = _compute_offerwall_provider_recommendations(
-            user_id=auth["target_user_id"],
-            limit=limit,
-            device=device,
-        )
-    except Exception:
-        items = _offerwall_provider_fallback(limit)
-    return {"user_id": auth["target_user_id"], "items": items}
-
-
-# Routes historiques conservées pour éviter de casser un ancien frontend.
-# Elles sont désormais soumises au même JWT et au contrôle admin.
-@app.get("/recommendations/{user_id}")
-def get_recommendations_legacy(
-    user_id: str,
-    request: Request,
-    limit: int = 10,
-    country: str | None = None,
-    device: str | None = None,
-):
-    auth = _resolve_recommendation_user(request, user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "recommendations")
-    out = _recommendations_payload(auth["target_user_id"], limit, country, device)
-    out["deprecated_route"] = True
-    return out
-
-
-@app.get("/personalization/{user_id}")
-def get_personalization_legacy(
-    user_id: str,
-    request: Request,
-    limit: int = 10,
-    country: str | None = None,
-    device: str | None = None,
-):
-    auth = _resolve_recommendation_user(request, user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "personalization")
-    out = _personalization_payload(auth["target_user_id"], limit, country, device)
-    out["deprecated_route"] = True
-    return out
-
-
-@app.get("/survey-recommendations/{user_id}")
-def get_survey_recommendations_legacy(user_id: str, request: Request, limit: int = 4):
-    auth = _resolve_recommendation_user(request, user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "survey-recommendations")
-    try:
-        items = _compute_survey_provider_recommendations(user_id=auth["target_user_id"], limit=limit)
-    except Exception:
-        items = _survey_provider_fallback(limit)
-    return {"user_id": auth["target_user_id"], "items": items, "deprecated_route": True}
-
-
-@app.get("/iframe-recommendations/{user_id}")
-def get_iframe_recommendations_legacy(user_id: str, request: Request, limit: int = 3):
-    auth = _resolve_recommendation_user(request, user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "iframe-recommendations")
-    try:
-        items = _compute_iframe_provider_recommendations(user_id=auth["target_user_id"], limit=limit)
-    except Exception:
-        items = _iframe_provider_fallback(limit)
-    return {"user_id": auth["target_user_id"], "items": items, "deprecated_route": True}
-
-
-@app.get("/offerwall-provider-recommendations/{user_id}")
-def get_offerwall_provider_recommendations_legacy(
-    user_id: str,
-    request: Request,
-    limit: int = 3,
-    device: str | None = None,
-):
-    auth = _resolve_recommendation_user(request, user_id)
-    _enforce_recommendation_rate_limit(auth["actor_user_id"], "offerwall-recommendations")
-    try:
-        items = _compute_offerwall_provider_recommendations(
-            user_id=auth["target_user_id"],
-            limit=limit,
-            device=device,
-        )
-    except Exception:
-        items = _offerwall_provider_fallback(limit)
-    return {"user_id": auth["target_user_id"], "items": items, "deprecated_route": True}
-
-
-@app.get("/offer-progress-notifications")
-async def offer_progress_notifications(request: Request, limit: int = 3, lookback_days: int = 14):
-    user = _require_user(request)
-    user_id = _safe_str(user.get("id")).strip()
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Session invalide (id absent)")
-
-    def _pg_in(values: list[str]) -> str:
-        cleaned: list[str] = []
-        for v in values:
-            s = _safe_str(v).strip()
-            if not s:
-                continue
-            s = s.replace('"', '""')
-            cleaned.append(f'"{s}"')
-        if not cleaned:
-            return "in.()"
-        return f"in.({','.join(cleaned)})"
-
-    now = datetime.now(timezone.utc)
-    since_iso = (now - timedelta(days=max(1, min(int(lookback_days), 60)))).isoformat()
-
-    try:
-        tracking_rows = _supabase_get(
-            "offer_tracking",
-            params={
-                "select": "offer_id,metadata,created_at,action_type,status",
-                "user_id": f"eq.{user_id}",
-                "created_at": f"gte.{since_iso}",
-                "order": "created_at.desc",
-                "limit": "200",
-            },
-            timeout_s=12,
-        )
-    except Exception:
-        tracking_rows = []
-
-    latest_by_offer: dict[str, dict] = {}
-    for row in tracking_rows:
-        oid = _safe_str(row.get("offer_id")).strip()
-        if not oid:
-            continue
-        if oid in latest_by_offer:
-            continue
-        latest_by_offer[oid] = row
-
-    offer_ids = list(latest_by_offer.keys())[:80]
-    if not offer_ids:
-        return {"user_id": user_id, "notifications": []}
-
-    try:
-        tx_rows = _supabase_get(
-            "transaction_offers",
-            params={
-                "select": "offer_id,type,status,event_id,event_name,created_at,points",
-                "user_id": f"eq.{user_id}",
-                "status": "eq.1",
-                "offer_id": _pg_in(offer_ids),
-                "order": "created_at.desc",
-                "limit": "800",
-            },
-            timeout_s=12,
-        )
-    except Exception:
-        tx_rows = []
-
-    completed_by_offer: dict[str, dict] = {}
-    for tx in tx_rows:
-        oid = _safe_str(tx.get("offer_id")).strip()
-        if not oid:
-            continue
-        bucket = completed_by_offer.get(oid)
-        if not bucket:
-            bucket = {"install": False, "event_ids": set(), "event_names": set()}
-            completed_by_offer[oid] = bucket
-        ttype = _safe_str(tx.get("type")).strip().lower()
-        if ttype == "install":
-            bucket["install"] = True
-        eid = _safe_str(tx.get("event_id")).strip()
-        if eid:
-            bucket["event_ids"].add(eid)
-        ename = _safe_str(tx.get("event_name")).strip().lower()
-        if ename:
-            bucket["event_names"].add(ename)
-
-    out: list[dict] = []
-    for offer_id in offer_ids:
-        row = latest_by_offer.get(offer_id) or {}
-        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-        if not isinstance(meta, dict):
-            meta = {}
-
-        offer_name = _safe_str(meta.get("offer_name") or meta.get("offer_title") or meta.get("title")).strip() or "Offre en cours"
-        image_url = _safe_str(meta.get("image_url") or meta.get("offer_image") or meta.get("offer_image_url")).strip()
-
-        template = meta.get("tasks_template")
-        if not isinstance(template, list) or not template:
-            continue
-
-        completed = completed_by_offer.get(offer_id) or {"install": False, "event_ids": set(), "event_names": set()}
-        install_done = bool(completed.get("install"))
-        if not install_done and not (completed.get("event_ids") or completed.get("event_names")):
-            continue
-
-        next_task = None
-        for t in template[:40]:
-            if not isinstance(t, dict):
-                continue
-            tid = _safe_str(t.get("id")).strip()
-            label = _safe_str(t.get("label")).strip()
-            ttype = _safe_str(t.get("type")).strip().lower()
-            if not tid and not label:
-                continue
-            if ttype == "install":
-                if install_done:
-                    continue
-                next_task = {"id": tid, "label": label or "Installer l'application", "type": "install", "points": safe_int(t.get("points"), 0)}
-                break
-            if tid and tid in completed.get("event_ids", set()):
-                continue
-            if label and label.lower() in completed.get("event_names", set()):
-                continue
-            next_task = {"id": tid, "label": label, "type": ttype or "task", "points": safe_int(t.get("points"), 0)}
-            break
-
-        if not next_task or not _safe_str(next_task.get("label")).strip():
-            continue
-
-        task_points = safe_int(next_task.get("points"), 0)
-        task_label = _safe_str(next_task.get("label")).strip()
-        body = f"Ta prochaine tâche : {task_label}."
-        if task_points > 0:
-            body = f"{body} Récompense potentielle : +{task_points} points."
-
-        dedupe_key = f"offer_next_task:{user_id}:{offer_id}:{_safe_str(next_task.get('id') or task_label).strip()}"
-        payload = {
-            "kind": "info",
-            "title": offer_name,
-            "body": body,
-            "action_url": "/offres?tab=history",
-            "dedupe_key": dedupe_key,
-            "target_points": task_points if task_points > 0 else None,
-            "data": {
-                "source": "offers_next_task",
-                "target_type": "offer",
-                "offer_id": offer_id,
-                "offer_title": offer_name,
-                "offer_image_url": image_url or None,
-                "next_task_id": _safe_str(next_task.get("id")).strip() or None,
-                "next_task_label": task_label,
-                "next_task_points": task_points if task_points > 0 else None,
-                "action_url": "/offres?tab=history",
-            },
-        }
-
-        out.append(payload)
-        if len(out) >= max(1, min(int(limit), 6)):
-            break
-
-    return {"user_id": user_id, "notifications": out}
-
-
-@app.post("/admin/quiz/generate")
-async def admin_quiz_generate(request: Request):
-    _require_admin(request)
-
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-
-    topic = body.get("topic") if isinstance(body, dict) else None
-    difficulty = body.get("difficulty") if isinstance(body, dict) else None
-
-    try:
-        llm = _generate_quiz_llm(topic=topic, difficulty=difficulty)
-    except Exception:
-        llm = None
-
-    if llm:
-        return llm
-
-    fallback = _fallback_quiz(topic=topic, difficulty=difficulty)
-    if isinstance(fallback, dict):
-        fallback["llm"] = _llm_status()
-        fallback["llm_error"] = resources.get("last_llm_error") or ""
-    return fallback
 
 
 def _calculate_level_from_xp(xp_total: int) -> dict:
@@ -5593,28 +1976,256 @@ async def support_chat(request: Request):
         }
 
 
-@app.post("/internal/quiz/generate")
-async def internal_quiz_generate(request: Request):
-    _require_internal_token(request)
+# =====================================================================================================
+# Outils internes pour l'admin et le marketing (protégés par IA_INTERNAL_TOKEN quand il est défini)
+# =====================================================================================================
 
+def _require_internal_token(request: Request) -> None:
+    expected = _safe_str(os.environ.get("IA_INTERNAL_TOKEN")).strip()
+    if not expected:
+        return
+    provided = _safe_str(request.headers.get("x-internal-token")).strip()
+    if not provided or provided != expected:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _extract_first_json_object(text: str) -> dict | None:
+    s = _safe_str(text).strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    start = s.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    for i in range(start, len(s)):
+        ch = s[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    obj = json.loads(s[start : i + 1])
+                    return obj if isinstance(obj, dict) else None
+                except Exception:
+                    return None
+    return None
+
+
+# --- Ping Groq : « est-ce que l'API répond vraiment ? » (utilisé par le voyant de l'admin) -------------
+_PING_CACHE: dict = {"at": 0.0, "value": None}
+_PING_CACHE_TTL_S = 20.0  # évite qu'un clic répété ne consomme des jetons pour rien
+
+
+@app.get("/internal/llm-ping")
+def internal_llm_ping(request: Request):
+    _require_internal_token(request)
+    now = monotonic()
+    cached = _PING_CACHE.get("value")
+    if cached is not None and now - float(_PING_CACHE.get("at") or 0.0) < _PING_CACHE_TTL_S:
+        return {**cached, "cached": True}
+
+    started = monotonic()
+    if not _groq_key():
+        value = {"ok": False, "configured": False, "latency_ms": 0, "error": "GROQ_API_KEY manquante", "version": SERVICE_VERSION}
+    else:
+        llm = _chat_llm(system_prompt="Réponds uniquement par: OK", user_prompt="ping", max_tokens=5, temperature=0)
+        latency = int((monotonic() - started) * 1000)
+        if llm:
+            value = {"ok": True, "configured": True, "latency_ms": latency, "model": _safe_str(llm.get("model")), "version": SERVICE_VERSION}
+        else:
+            value = {
+                "ok": False,
+                "configured": True,
+                "latency_ms": latency,
+                "error": _safe_str(resources.get("last_llm_error") or "Pas de réponse")[:160],
+                "version": SERVICE_VERSION,
+            }
+    _PING_CACHE["at"] = now
+    _PING_CACHE["value"] = value
+    return {**value, "cached": False}
+
+
+# --- Légendes marketing --------------------------------------------------------------------------------
+# Le moteur de faits (appwrite/shared/weeklyHighlightsEngine.mjs) calcule les chiffres ; le modèle ne fait que
+# rédiger. Tout nombre du texte généré doit exister dans les faits reçus, sinon le texte est REJETÉ et remplacé
+# par un texte de secours fixe : le modèle ne peut donc pas inventer un montant.
+
+_CAPTION_NETWORKS = {"instagram": 300, "tiktok": 150, "x": 240, "snap": 120, "discord": 400, "facebook": 300}
+_CAPTION_LANGS = {"fr", "en", "es", "de", "it", "nl"}
+_CAPTION_BANNED_BRANDS = (
+    "amazon", "paypal", "steam", "netflix", "google play", "apple", "itunes", "spotify", "playstation", "xbox", "nintendo", "uber",
+)
+_CAPTION_BANNED_PROMISES = ("garanti", "garantie", "guaranteed", "sans effort", "argent facile", "easy money", "devenir riche", "get rich")
+_CAPTION_FALLBACK_CTA = {
+    "fr": "Rejoins GiftPlayz.",
+    "en": "Join GiftPlayz.",
+    "es": "Únete a GiftPlayz.",
+    "de": "Mach mit bei GiftPlayz.",
+    "it": "Unisciti a GiftPlayz.",
+    "nl": "Doe mee met GiftPlayz.",
+}
+_NUMBER_RE = re.compile(r"\d{1,3}(?:[   ]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?")
+
+
+def _normalize_number(raw: str) -> str | None:
+    cleaned = raw.replace(" ", "").replace(" ", "").replace(" ", "").replace(",", ".")
+    try:
+        value = float(cleaned)
+    except Exception:
+        return None
+    return str(int(value)) if value == int(value) else str(round(value, 2))
+
+
+def _numbers_in(text: str) -> set[str]:
+    out: set[str] = set()
+    for m in _NUMBER_RE.finditer(_safe_str(text)):
+        n = _normalize_number(m.group(0))
+        if n is not None:
+            out.add(n)
+    return out
+
+
+def _numbers_in_value(value) -> set[str]:
+    """Tous les nombres présents dans une structure (dict/list/str/int/float), en ignorant les booléens."""
+    if isinstance(value, bool) or value is None:
+        return set()
+    if isinstance(value, (int, float)):
+        n = _normalize_number(str(value))
+        return {n} if n is not None else set()
+    if isinstance(value, str):
+        return _numbers_in(value)
+    if isinstance(value, dict):
+        out: set[str] = set()
+        for v in value.values():
+            out |= _numbers_in_value(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        out = set()
+        for v in value:
+            out |= _numbers_in_value(v)
+        return out
+    return set()
+
+
+def _clean_hashtags(raw, limit: int = 5) -> list[str]:
+    items = raw if isinstance(raw, list) else []
+    out: list[str] = []
+    for item in items:
+        tag = re.sub(r"[^0-9A-Za-zÀ-ÿ_]", "", _safe_str(item).lstrip("#"))
+        if tag and not tag.isdigit() and tag.lower() not in {t.lower() for t in out}:
+            out.append(tag[:30])
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _caption_problem(headline: str, caption: str, hashtags: list[str], allowed_numbers: set[str]) -> str | None:
+    blob = f"{headline}\n{caption}\n{' '.join(hashtags)}"
+    lowered = blob.lower()
+    extra = _numbers_in(blob) - allowed_numbers
+    if extra:
+        return f"nombre non fourni: {sorted(extra)[:3]}"
+    for brand in _CAPTION_BANNED_BRANDS:
+        if brand in lowered:
+            return f"marque tierce: {brand}"
+    for word in _CAPTION_BANNED_PROMISES:
+        if word in lowered:
+            return f"promesse interdite: {word}"
+    return None
+
+
+def _fallback_caption(highlight: dict, lang: str, max_len: int) -> dict:
+    headline = _safe_str(highlight.get("headline")).strip()
+    detail = _safe_str(highlight.get("detail")).strip()
+    cta = _CAPTION_FALLBACK_CTA.get(lang, _CAPTION_FALLBACK_CTA["fr"])
+    caption = " ".join(part for part in (detail, cta) if part)[:max_len].rstrip()
+    return {"headline": headline[:90], "caption": caption, "hashtags": ["GiftPlayz"]}
+
+
+@app.post("/internal/marketing-caption")
+async def internal_marketing_caption(request: Request):
+    _require_internal_token(request)
     try:
         body = await request.json()
     except Exception:
         body = {}
+    if not isinstance(body, dict):
+        body = {}
 
-    topic = body.get("topic") if isinstance(body, dict) else None
-    difficulty = body.get("difficulty") if isinstance(body, dict) else None
+    highlight = body.get("highlight") if isinstance(body.get("highlight"), dict) else {}
+    headline_in = _safe_str(highlight.get("headline")).strip()
+    if not headline_in:
+        raise HTTPException(status_code=400, detail="highlight.headline requis")
 
+    network = _safe_str(body.get("network")).strip().lower()
+    if network not in _CAPTION_NETWORKS:
+        network = "instagram"
+    lang = _safe_str(body.get("lang")).strip().lower()
+    if lang not in _CAPTION_LANGS:
+        lang = "fr"
+    max_len = _CAPTION_NETWORKS[network]
+
+    detail_in = _safe_str(highlight.get("detail")).strip()
+    figures = highlight.get("figures") if isinstance(highlight.get("figures"), (dict, list)) else {}
+    allowed = _numbers_in(headline_in) | _numbers_in(detail_in) | _numbers_in_value(figures)
+
+    sys_prompt = (
+        "Tu rédiges des publications sobres et professionnelles pour GiftPlayz, un site de récompenses "
+        "(mini-jeux, sondages, offres) où l'on échange des points contre des cartes cadeaux. "
+        f"Langue de sortie: {lang}. Réseau: {network}. "
+        "Règles strictes: n'utilise QUE les faits fournis; n'invente aucun chiffre, aucun montant, aucune date; "
+        "n'écris aucun nombre qui ne figure pas dans les faits; ne cite aucune marque tierce; "
+        "ne promets aucun gain et ne laisse pas entendre qu'un gain est garanti; pas d'emoji; pas de majuscules criardes; "
+        "pas de point d'exclamation répété; ne cite aucun pseudo sauf s'il est dans les faits. "
+        'Réponds UNIQUEMENT en JSON valide: {"headline":"...","caption":"...","hashtags":["..."]}.'
+    )
+    user_prompt = (
+        f"Temps fort à annoncer: {headline_in}\n"
+        f"Détail: {detail_in or '(aucun)'}\n"
+        f"Faits chiffrés autorisés (JSON): {json.dumps(figures, ensure_ascii=False)[:1500]}\n"
+        f"Longueur maximale de la légende: {max_len} caractères. Titre court (moins de 70 caractères). "
+        "3 à 5 hashtags sans espaces."
+    )
+
+    reason = "llm_unavailable"
+    llm = None
     try:
-        llm = _generate_quiz_llm(topic=topic, difficulty=difficulty)
+        llm = _chat_llm(system_prompt=sys_prompt, user_prompt=user_prompt, max_tokens=300, temperature=0.5)
     except Exception:
         llm = None
 
     if llm:
-        return llm
+        obj = _extract_first_json_object(_safe_str(llm.get("content")))
+        if obj:
+            headline = _safe_str(obj.get("headline")).strip()[:90]
+            caption = _safe_str(obj.get("caption")).strip()
+            hashtags = _clean_hashtags(obj.get("hashtags"))
+            if not headline or not caption:
+                reason = "llm_incomplete"
+            else:
+                caption = caption[:max_len].rstrip()
+                problem = _caption_problem(headline, caption, hashtags, allowed)
+                if problem is None:
+                    return {
+                        "headline": headline,
+                        "caption": caption,
+                        "hashtags": hashtags,
+                        "source": "groq",
+                        "model": _safe_str(llm.get("model")),
+                        "reason": "validated",
+                        "network": network,
+                        "lang": lang,
+                    }
+                reason = f"rejected: {problem}"
+        else:
+            reason = "llm_not_json"
 
-    fallback = _fallback_quiz(topic=topic, difficulty=difficulty)
-    if isinstance(fallback, dict):
-        fallback["llm"] = _llm_status()
-        fallback["llm_error"] = resources.get("last_llm_error") or ""
-    return fallback
+    fb = _fallback_caption(highlight, lang, max_len)
+    return {**fb, "source": "fallback", "model": "", "reason": reason, "network": network, "lang": lang}
