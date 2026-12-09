@@ -2258,9 +2258,18 @@ def _clean_charter(raw) -> dict:
     }
 
 
-def _caption_problem(headline: str, caption: str, hashtags: list[str], allowed_numbers: set[str], charter: dict | None = None) -> str | None:
+_FR_VOUS_RE = re.compile(r"\b(vous|votre|vos|vôtre|vôtres)\b", re.IGNORECASE)
+
+
+def _wants_tutoiement(charter: dict | None, lang: str) -> bool:
+    return lang == "fr" and "tu" in _safe_str((charter or {}).get("person")).lower()
+
+
+def _caption_problem(headline: str, caption: str, hashtags: list[str], allowed_numbers: set[str], charter: dict | None = None, lang: str = "") -> str | None:
     blob = f"{headline}\n{caption}\n{' '.join(hashtags)}"
     lowered = blob.lower()
+    if _wants_tutoiement(charter, lang) and _FR_VOUS_RE.search(blob):
+        return "charte, vouvoiement (la charte demande le tutoiement)"
     if charter:
         for phrase in charter.get("banned", []):
             if phrase and phrase in lowered:
@@ -2323,6 +2332,7 @@ async def internal_marketing_caption(request: Request):
     charter = _clean_charter(body.get("charter"))
     hashtag_limit = charter["max_hashtags"] or 5
     levers = _clean_levers(body.get("levers"))
+    image_text = _clean_image_text(body.get("overlay"))
 
     sys_prompt = (
         "Tu rédiges des publications sobres et professionnelles pour GiftPlayz, un site de récompenses "
@@ -2354,6 +2364,11 @@ async def internal_marketing_caption(request: Request):
             "la ligne rouge est la version manipulatrice, strictement interdite):\n"
             + "\n".join(f"- {l['name']}: {l['use']} LIGNE ROUGE: {l['red_line']}" for l in levers)
         )
+    if image_text:
+        sys_prompt += (
+            "\n\nTEXTE DÉJÀ POSÉ SUR L'IMAGE (la légende doit rester cohérente avec lui: même ton, même levier, mêmes faits; "
+            "ne le recopie pas mot pour mot et ne le contredis jamais): " + " | ".join(image_text) + "."
+        )
     user_prompt = (
         f"Temps fort à annoncer: {headline_in}\n"
         f"Détail: {detail_in or '(aucun)'}\n"
@@ -2363,57 +2378,193 @@ async def internal_marketing_caption(request: Request):
     )
 
     reason = "llm_unavailable"
+    result = None
     llm = None
-    llm_error = ""
-    started = monotonic()
-    try:
-        llm = _chat_llm(system_prompt=sys_prompt, user_prompt=user_prompt, max_tokens=300, temperature=0.5)
-    except Exception as exc:
-        llm = None
-        llm_error = f"{type(exc).__name__}"
-    elapsed_ms = int((monotonic() - started) * 1000)
-
-    # Journal de génération : ce qui a été envoyé, ce qui est revenu, ce qui a été vérifié (lu par l'admin, jamais public).
     trace = {
         "charter": charter["version"],
         "levers": [l["id"] or l["name"] for l in levers],
         "system": sys_prompt,
         "user": user_prompt,
         "numbersAllowed": sorted(allowed)[:40],
-        "ms": elapsed_ms,
-        "model": _safe_str((llm or {}).get("model")),
-        "raw": _safe_str((llm or {}).get("content"))[:900],
-        "error": llm_error,
+        "ms": 0,
+        "model": "",
+        "raw": "",
+        "error": "",
         "problem": None,
+        "attempts": 0,
+        "imageText": image_text,
     }
-
-    result = None
-    if llm:
+    started = monotonic()
+    prompt_now = user_prompt
+    # Jusqu'à 2 essais : si le texte est rejeté par une règle dure, on redemande UNE fois en citant la règle enfreinte.
+    for attempt in (1, 2):
+        llm = None
+        try:
+            llm = _chat_llm(system_prompt=sys_prompt, user_prompt=prompt_now, max_tokens=300, temperature=0.5)
+        except Exception as exc:
+            trace["error"] = f"{type(exc).__name__}"
+        trace["attempts"] = attempt
+        trace["model"] = _safe_str((llm or {}).get("model"))
+        trace["raw"] = _safe_str((llm or {}).get("content"))[:900]
+        if not llm:
+            reason = "llm_unavailable"
+            break
         obj = _extract_first_json_object(_safe_str(llm.get("content")))
-        if obj:
-            headline = _safe_str(obj.get("headline")).strip()[:90]
-            caption = _safe_str(obj.get("caption")).strip()
-            hashtags = _clean_hashtags(obj.get("hashtags"), limit=hashtag_limit)
-            if not headline or not caption:
-                reason = "llm_incomplete"
-            else:
-                caption = caption[:max_len].rstrip()
-                problem = _caption_problem(headline, caption, hashtags, allowed, charter)
-                if problem is None:
-                    result = {
-                        "headline": headline,
-                        "caption": caption,
-                        "hashtags": hashtags,
-                        "source": "groq",
-                        "model": _safe_str(llm.get("model")),
-                        "reason": "validated",
-                    }
-                else:
-                    reason = f"rejected: {problem}"
-                    trace["problem"] = problem
-        else:
+        if not obj:
             reason = "llm_not_json"
+            break
+        headline = _safe_str(obj.get("headline")).strip()[:90]
+        caption = _safe_str(obj.get("caption")).strip()
+        hashtags = _clean_hashtags(obj.get("hashtags"), limit=hashtag_limit)
+        if not headline or not caption:
+            reason = "llm_incomplete"
+            break
+        caption = caption[:max_len].rstrip()
+        problem = _caption_problem(headline, caption, hashtags, allowed, charter, lang)
+        if problem is None:
+            trace["problem"] = None
+            result = {"headline": headline, "caption": caption, "hashtags": hashtags, "source": "groq", "model": _safe_str(llm.get("model")), "reason": "validated"}
+            break
+        reason = f"rejected: {problem}"
+        trace["problem"] = problem
+        prompt_now = user_prompt + f"\n\nTon texte précédent a été REJETÉ ({problem}). Réécris-le en corrigeant exactement ce point, sans rien ajouter d'autre."
+    trace["ms"] = int((monotonic() - started) * 1000)
 
     if result is None:
         result = {**_fallback_caption(highlight, lang, max_len), "source": "fallback", "model": "", "reason": reason}
     return {**result, "network": network, "lang": lang, "charter": charter["version"], "levers": trace["levers"], "trace": trace}
+
+
+def _clean_image_text(raw) -> list[str]:
+    """Texte déjà posé sur l'image (surtitre, phrase d'appui, phrase d'appel) : borné, nettoyé, 3 morceaux au plus."""
+    if isinstance(raw, dict):
+        raw = [raw.get("kicker"), raw.get("headline"), raw.get("sub"), raw.get("cta")]
+    out = []
+    for item in (raw if isinstance(raw, list) else [])[:4]:
+        text = _safe_str(item).strip()
+        if text:
+            out.append(text[:140])
+    return out
+
+
+_OVERLAY_LIMITS = {"kicker": 30, "sub": 110, "cta": 40}
+
+
+def _overlay_problem(parts: dict, allowed: set[str], charter: dict, lang: str) -> str | None:
+    for key, limit in _OVERLAY_LIMITS.items():
+        if len(parts.get(key, "")) > limit:
+            return f"{key} trop long ({len(parts[key])} > {limit})"
+    if not parts.get("kicker") or not parts.get("cta"):
+        return "surtitre ou phrase d'appel vide"
+    blob = "\n".join(parts.get(k, "") for k in ("kicker", "sub", "cta"))
+    if "!" in blob:
+        return "point d'exclamation interdit sur l'image"
+    return _caption_problem("", blob, [], allowed, charter, lang)
+
+
+@app.post("/internal/marketing-overlay")
+async def internal_marketing_overlay(request: Request):
+    """Texte court posé sur l'image (surtitre, phrase d'appui, phrase d'appel), écrit selon le levier d'influence.
+
+    Le site calcule d'abord une BASE sûre (texte fixe, fondé sur les faits réels et sur les limites réelles du site). Le modèle ne fait que la
+    reformuler : même sens, mêmes faits, aucune affirmation nouvelle. Tout texte qui enfreint une règle dure est rejeté (une relance, puis le
+    texte de base est conservé). Le titre et les chiffres de l'image ne passent jamais par ici."""
+    _require_internal_token(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    highlight = body.get("highlight") if isinstance(body.get("highlight"), dict) else {}
+    headline_in = _safe_str(highlight.get("headline")).strip()
+    if not headline_in:
+        raise HTTPException(status_code=400, detail="highlight.headline requis")
+    base = body.get("base") if isinstance(body.get("base"), dict) else {}
+    base_parts = {k: _safe_str(base.get(k)).strip()[:160] for k in ("kicker", "sub", "cta")}
+    if not base_parts["kicker"] and not base_parts["cta"]:
+        raise HTTPException(status_code=400, detail="base requise")
+
+    lang = "fr"  # les visuels du site sont en français
+    detail_in = _safe_str(highlight.get("detail")).strip()
+    figures = highlight.get("figures") if isinstance(highlight.get("figures"), (dict, list)) else {}
+    extra_numbers = _numbers_in_value(body.get("windowDays"))
+    allowed = _numbers_in(headline_in) | _numbers_in(detail_in) | _numbers_in_value(figures) | extra_numbers
+    charter = _clean_charter(body.get("charter"))
+    levers = _clean_levers(body.get("levers"))
+
+    sys_prompt = (
+        "Tu écris le TEXTE COURT posé sur une image de réseau social pour GiftPlayz, un site de récompenses (mini-jeux, sondages, offres). "
+        "Trois champs: kicker (surtitre, 2 à 4 mots, 30 caractères maximum), sub (une seule phrase d'appui, 110 caractères maximum, "
+        "uniquement des faits fournis), cta (phrase d'appel courte à l'impératif, au tutoiement, 40 caractères maximum). "
+        "On te donne une BASE SÛRE: reformule-la dans tes mots en gardant exactement le même sens et les mêmes faits. "
+        "N'ajoute AUCUNE affirmation nouvelle: pas de limite, de durée, de rareté, de preuve, de nombre ou de promesse qui ne soit pas dans la base ou les faits. "
+        "Pas d'emoji, aucun point d'exclamation, pas de majuscules criardes, aucune marque tierce, ne promets aucun gain. "
+        'Réponds UNIQUEMENT en JSON valide: {"kicker":"...","sub":"...","cta":"..."}.'
+    )
+    if charter["voice"]:
+        sys_prompt += f"\n\nVoix: {charter['voice']}" + (f" Adresse: {charter['person']}." if charter["person"] else "")
+    if charter["avoid"]:
+        sys_prompt += "\nÀ éviter: " + "; ".join(charter["avoid"]) + "."
+    if charter["banned"]:
+        sys_prompt += "\nExpressions INTERDITES (le texte sera rejeté): " + ", ".join(charter["banned"][:40]) + "."
+    if levers:
+        sys_prompt += (
+            "\n\nLEVIER D'INFLUENCE À SERVIR (de façon honnête, appuyé sur un fait fourni; la ligne rouge est la version manipulatrice, strictement interdite):\n"
+            + "\n".join(f"- {l['name']}: {l['use']} LIGNE ROUGE: {l['red_line']}" for l in levers)
+        )
+    user_prompt = (
+        f"Temps fort (déjà écrit en grand sur l'image, ne le répète pas): {headline_in}\n"
+        f"Détail: {detail_in or '(aucun)'}\n"
+        f"Faits chiffrés autorisés (JSON): {json.dumps(figures, ensure_ascii=False)[:1200]}\n"
+        f"BASE SÛRE à reformuler -> kicker: {base_parts['kicker'] or '(aucun)'} | sub: {base_parts['sub'] or '(aucun)'} | cta: {base_parts['cta'] or '(aucun)'}"
+    )
+
+    trace = {
+        "charter": charter["version"],
+        "levers": [l["id"] or l["name"] for l in levers],
+        "system": sys_prompt,
+        "user": user_prompt,
+        "numbersAllowed": sorted(allowed)[:40],
+        "ms": 0,
+        "model": "",
+        "raw": "",
+        "error": "",
+        "problem": None,
+        "attempts": 0,
+    }
+    reason = "llm_unavailable"
+    result = None
+    started = monotonic()
+    prompt_now = user_prompt
+    for attempt in (1, 2):
+        llm = None
+        try:
+            llm = _chat_llm(system_prompt=sys_prompt, user_prompt=prompt_now, max_tokens=200, temperature=0.4)
+        except Exception as exc:
+            trace["error"] = f"{type(exc).__name__}"
+        trace["attempts"] = attempt
+        trace["model"] = _safe_str((llm or {}).get("model"))
+        trace["raw"] = _safe_str((llm or {}).get("content"))[:600]
+        if not llm:
+            reason = "llm_unavailable"
+            break
+        obj = _extract_first_json_object(_safe_str(llm.get("content")))
+        if not obj:
+            reason = "llm_not_json"
+            break
+        parts = {k: _safe_str(obj.get(k)).strip().strip('"') for k in ("kicker", "sub", "cta")}
+        problem = _overlay_problem(parts, allowed, charter, lang)
+        if problem is None:
+            trace["problem"] = None
+            result = {**parts, "source": "groq", "model": _safe_str(llm.get("model")), "reason": "validated"}
+            break
+        reason = f"rejected: {problem}"
+        trace["problem"] = problem
+        prompt_now = user_prompt + f"\n\nTon texte précédent a été REJETÉ ({problem}). Réécris-le en corrigeant exactement ce point."
+    trace["ms"] = int((monotonic() - started) * 1000)
+
+    if result is None:
+        result = {**base_parts, "source": "fallback", "model": "", "reason": reason}
+    return {**result, "charter": charter["version"], "levers": trace["levers"], "trace": trace}

@@ -37,7 +37,8 @@ def fake_post(url, **kw):
     assert url.startswith("https://api.groq.com/"), f"appel inattendu: {url}"
     v = mode["v"]
     if v == "ok":
-        return FakeResp(200, {"choices": [{"message": {"content": mode["content"] or "OK"}}]})
+        content = mode["seq"].pop(0) if mode.get("seq") else (mode["content"] or "OK")
+        return FakeResp(200, {"choices": [{"message": {"content": content}}]})
     if v == "rate_then_ok":
         return FakeResp(429, {"error": "rate"}) if len(calls) == 1 else FakeResp(200, {"choices": [{"message": {"content": "Bonjour"}}]})
     if v == "bad_key":
@@ -205,6 +206,67 @@ with TestClient(A.app) as c:
     r = caption(good)
     check("sans leviers ni charte : fonctionne comme avant", r["source"] == "groq" and r["levers"] == [], r)
 
+    # --- tutoiement + une relance après rejet ---
+    vous = json.dumps({"headline": "200 € retirés", "caption": "Découvrez 3 retraits confirmés et vos récompenses.", "hashtags": []})
+    r = caption(vous, charter=charter)
+    check("charte : vouvoiement rejeté (la charte demande le tutoiement)", r["source"] == "fallback" and "vouvoiement" in r["reason"], r)
+    r = caption(vous, charter=charter, lang="en")
+    check("tutoiement : ne concerne que le français", r["source"] == "groq" or "vouvoiement" not in r["reason"], r)
+    mode["seq"] = [vous, good]; calls.clear()
+    r = caption("", charter=charter)
+    mode["seq"] = []
+    check("relance : 1er texte rejeté, 2e accepté", r["source"] == "groq" and r["trace"]["attempts"] == 2 and len(calls) == 2, r["trace"])
+    mode["seq"] = [vous, vous]; calls.clear()
+    r = caption("", charter=charter)
+    mode["seq"] = []
+    check("relance : 2 rejets -> texte de secours, jamais plus de 2 appels", r["source"] == "fallback" and len(calls) == 2, (r["reason"], len(calls)))
+    payloads.clear()
+    r = caption(good, charter=charter, overlay={"kicker": "Ces 5 derniers jours", "sub": "3 retraits confirmés.", "cta": "Rejoins la communauté"})
+    sys_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    check("cohérence : la légende reçoit le texte déjà posé sur l'image", "TEXTE DÉJÀ POSÉ SUR L'IMAGE" in sys_text and "Rejoins la communauté" in sys_text and r["trace"]["imageText"], r["trace"].get("imageText"))
+
+    # --- texte de l'image (surtitre, phrase d'appui, phrase d'appel) ---
+    BASE = {"kicker": "Ces 5 derniers jours", "sub": "3 retraits confirmés.", "cta": "Rejoins la communauté"}
+    lv1 = [lv[0]]
+
+    def overlay(content, base=BASE, hl=HL, **extra):
+        mode["v"], mode["content"], mode["seq"] = "ok", content, []
+        return c.post("/internal/marketing-overlay", json={"highlight": hl, "base": base, "windowDays": 5, "charter": charter, "levers": lv1, **extra}).json()
+
+    ov_ok = json.dumps({"kicker": "Sur 5 jours", "sub": "3 retraits confirmés sur le site.", "cta": "Rejoins-nous"})
+    payloads.clear()
+    r = overlay(ov_ok)
+    sys_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    user_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "user"), "")
+    check("image : texte reformulé accepté", r["source"] == "groq" and r["kicker"] == "Sur 5 jours" and r["cta"] == "Rejoins-nous" and r["reason"] == "validated", r)
+    check("image : base sûre, levier et ligne rouge transmis au modèle", "BASE SÛRE" in user_text and "Rejoins la communauté" in user_text and "LIGNE ROUGE: Aucun chiffre inventé." in sys_text, sys_text[-300:])
+    check("image : journal (prompts, sortie brute, essais)", r["trace"]["attempts"] == 1 and r["trace"]["raw"].startswith("{") and "5" in r["trace"]["numbersAllowed"], r["trace"])
+
+    bad_cases = {
+        "nombre inventé": {"kicker": "Sur 5 jours", "sub": "999 retraits confirmés.", "cta": "Rejoins-nous"},
+        "faux compte à rebours": {"kicker": "Sur 5 jours", "sub": "3 retraits confirmés.", "cta": "Dernière chance, compte à rebours"},
+        "vouvoiement": {"kicker": "Sur 5 jours", "sub": "3 retraits confirmés.", "cta": "Rejoignez-nous, vous allez aimer"},
+        "exclamation": {"kicker": "Sur 5 jours", "sub": "3 retraits confirmés.", "cta": "Rejoins-nous !"},
+        "emoji": {"kicker": "Sur 5 jours 🎉", "sub": "3 retraits confirmés.", "cta": "Rejoins-nous"},
+        "marque tierce": {"kicker": "Sur 5 jours", "sub": "3 retraits, cartes Amazon.", "cta": "Rejoins-nous"},
+        "gain garanti": {"kicker": "Sur 5 jours", "sub": "Gains garantis.", "cta": "Rejoins-nous"},
+        "trop long": {"kicker": "Sur 5 jours", "sub": "x" * 140, "cta": "Rejoins-nous"},
+        "cta vide": {"kicker": "Sur 5 jours", "sub": "3 retraits confirmés.", "cta": ""},
+    }
+    for label, obj in bad_cases.items():
+        r = overlay(json.dumps(obj))
+        check(f"image : {label} rejeté -> texte de base conservé", r["source"] == "fallback" and r["kicker"] == BASE["kicker"] and r["cta"] == BASE["cta"] and r["reason"].startswith("rejected"), r)
+
+    mode["v"], mode["content"], mode["seq"] = "ok", "", [json.dumps(bad_cases["nombre inventé"]), ov_ok]; calls.clear()
+    r = c.post("/internal/marketing-overlay", json={"highlight": HL, "base": BASE, "windowDays": 5, "charter": charter, "levers": lv1}).json()
+    mode["seq"] = []
+    check("image : relance après rejet (2 appels, 2e accepté)", r["source"] == "groq" and r["trace"]["attempts"] == 2 and len(calls) == 2, r["trace"])
+
+    r = overlay("pas du json")
+    check("image : réponse non JSON -> texte de base", r["source"] == "fallback" and r["reason"] == "llm_not_json" and r["sub"] == BASE["sub"], r)
+    check("image : sans base refusé (400)", c.post("/internal/marketing-overlay", json={"highlight": HL, "base": {}}).status_code == 400)
+    check("image : highlight vide refusé (400)", c.post("/internal/marketing-overlay", json={"highlight": {}, "base": BASE}).status_code == 400)
+
     mode["v"] = "ok"
     bad = c.post("/internal/marketing-caption", json={"highlight": {}})
     check("highlight vide refusé (400)", bad.status_code == 400)
@@ -217,6 +279,6 @@ with TestClient(A.app) as c:
     os.environ.pop("IA_INTERNAL_TOKEN", None)
 
 paths = sorted(r.path for r in A.app.routes if hasattr(r, "methods") and not r.path.startswith(("/openapi", "/docs", "/redoc")))
-check("routes exposées", paths == ["/health", "/internal/llm-ping", "/internal/marketing-caption", "/support/chat", "/translate"], paths)
+check("routes exposées", paths == ["/health", "/internal/llm-ping", "/internal/marketing-caption", "/internal/marketing-overlay", "/support/chat", "/translate"], paths)
 print("\nTOUT OK" if not failures else f"\n{failures} échec(s)")
 sys.exit(1 if failures else 0)
