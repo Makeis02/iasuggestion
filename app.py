@@ -649,8 +649,15 @@ def _supabase_get_first_success(table: str, variants: list[dict], timeout_s: int
 
 # --- LLM : Groq (API compatible OpenAI) -------------------------------------------------------------
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
-GROQ_FALLBACK_MODELS = ["llama-3.1-8b-instant"]
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+# Groq retire régulièrement des modèles (llama-3.3-70b-versatile et llama-3.1-8b-instant ont été arrêtés le 16/08/2026).
+# On essaie d'abord GROQ_MODEL (si défini), puis ces modèles ; si TOUS sont introuvables, on interroge /models
+# pour en choisir un qui existe encore, sans attendre qu'on corrige le code.
+GROQ_DEFAULT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+_GROQ_NOT_CHAT = ("whisper", "guard", "safeguard", "orpheus", "tts", "embed", "compound", "playai")
+_GROQ_PREFERENCE = ("gpt-oss-120b", "gpt-oss-20b", "70b", "qwen", "llama")
+_GROQ_DISCOVERY: dict = {"at": 0.0, "ids": []}
+_GROQ_DISCOVERY_TTL_S = 3600.0
 
 
 def _groq_key() -> str:
@@ -658,17 +665,86 @@ def _groq_key() -> str:
 
 
 def _groq_models() -> list[str]:
-    primary = _safe_str(os.environ.get("GROQ_MODEL")).strip() or GROQ_DEFAULT_MODEL
+    primary = _safe_str(os.environ.get("GROQ_MODEL")).strip()
     out: list[str] = []
-    for m in [primary, *GROQ_FALLBACK_MODELS]:
+    for m in [primary, *GROQ_DEFAULT_MODELS]:
         if m and m not in out:
             out.append(m)
     return out
 
 
+def _groq_discover_models(key: str) -> list[str]:
+    """Modèles de chat réellement disponibles chez Groq pour cette clé (mis en cache 1 h), du plus au moins préféré."""
+    now = monotonic()
+    if _GROQ_DISCOVERY["ids"] and now - float(_GROQ_DISCOVERY["at"]) < _GROQ_DISCOVERY_TTL_S:
+        return list(_GROQ_DISCOVERY["ids"])
+    try:
+        resp = requests.get(GROQ_MODELS_URL, headers={"Authorization": f"Bearer {key}"}, timeout=10)
+        if not resp.ok:
+            return []
+        rows = (resp.json() or {}).get("data") or []
+    except Exception:
+        return []
+    ids = [
+        _safe_str(r.get("id")).strip()
+        for r in rows
+        if isinstance(r, dict) and r.get("active", True) is not False
+    ]
+    chat = [i for i in ids if i and not any(bad in i.lower() for bad in _GROQ_NOT_CHAT)]
+
+    def rank(model_id: str) -> int:
+        low = model_id.lower()
+        for idx, token in enumerate(_GROQ_PREFERENCE):
+            if token in low:
+                return idx
+        return len(_GROQ_PREFERENCE)
+
+    chat.sort(key=lambda i: (rank(i), i))
+    _GROQ_DISCOVERY["at"] = now
+    _GROQ_DISCOVERY["ids"] = chat
+    return list(chat)
+
+
 def _llm_status() -> dict:
     # Volontairement minimal : ni clé, ni longueur de clé, ni modèle.
     return {"provider": "groq", "configured": bool(_groq_key())}
+
+
+def _groq_call(key: str, model: str, system_prompt: str, user_prompt: str, max_tokens: int, temperature: float):
+    """Un appel. Renvoie (contenu | None, code HTTP | 0, message d'erreur)."""
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "max_tokens": int(max_tokens),
+        "temperature": float(temperature),
+        "stream": False,
+    }
+    if model.startswith("openai/gpt-oss"):
+        # Modèles « à raisonnement » : on limite la réflexion et on garde de la marge, sinon la réponse peut rester vide.
+        payload["reasoning_effort"] = "low"
+        payload["max_tokens"] = max(int(max_tokens), 256)
+    try:
+        resp = requests.post(
+            GROQ_URL,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=30,
+        )
+    except Exception as e:
+        return None, 0, f"groq error: {e}"
+    if not resp.ok:
+        return None, int(resp.status_code), f"groq HTTP {resp.status_code} ({model}): {_safe_str(resp.text)[:200]}"
+    try:
+        raw = resp.json() or {}
+        content = _safe_str(((raw.get("choices") or [])[0] or {}).get("message", {}).get("content")).strip()
+    except Exception:
+        content = ""
+    if not content:
+        return None, 200, f"groq empty response ({model})"
+    return content, 200, ""
 
 
 def _chat_llm(system_prompt: str, user_prompt: str, max_tokens: int = 220, temperature: float = 0.8) -> dict | None:
@@ -677,46 +753,45 @@ def _chat_llm(system_prompt: str, user_prompt: str, max_tokens: int = 220, tempe
         resources["last_llm_error"] = "LLM non configuré (définir GROQ_API_KEY)"
         return None
 
+    tried: list[str] = []
+    first_error = ""
     last_error = ""
-    for model in _groq_models():
-        try:
-            resp = requests.post(
-                GROQ_URL,
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "max_tokens": int(max_tokens),
-                    "temperature": float(temperature),
-                    "stream": False,
-                },
-                timeout=30,
-            )
-            if not resp.ok:
-                last_error = f"groq HTTP {resp.status_code}: {_safe_str(resp.text)[:200]}"
-                # Clé refusée : inutile d'essayer un autre modèle.
-                if resp.status_code in (401, 403):
-                    break
-                # Modèle retiré, limite atteinte ou panne passagère : on tente le modèle suivant.
-                continue
-            raw = resp.json() or {}
-            try:
-                content = _safe_str(((raw.get("choices") or [])[0] or {}).get("message", {}).get("content"))
-            except Exception:
-                content = ""
-            content = content.strip()
-            if not content:
-                last_error = "groq empty response"
-                continue
+    statuses: list[int] = []
+
+    def attempt(model: str):
+        nonlocal first_error, last_error
+        tried.append(model)
+        content, status, error = _groq_call(key, model, system_prompt, user_prompt, max_tokens, temperature)
+        statuses.append(status)
+        if content:
             resources.pop("last_llm_error", None)
             return {"content": content, "source": "groq", "model": model}
-        except Exception as e:
-            last_error = f"groq error: {e}"
-            continue
-    resources["last_llm_error"] = last_error or "groq: all models failed"
+        last_error = error
+        first_error = first_error or error
+        return None
+
+    for model in _groq_models():
+        result = attempt(model)
+        if result:
+            return result
+        # Clé refusée : inutile d'essayer un autre modèle.
+        if statuses[-1] in (401, 403):
+            resources["last_llm_error"] = last_error
+            return None
+
+    # Tous les modèles prévus sont introuvables (retirés) : on cherche ceux qui existent encore.
+    if statuses and all(code in (400, 404) for code in statuses):
+        for model in _groq_discover_models(key):
+            if model in tried:
+                continue
+            result = attempt(model)
+            if result:
+                return result
+            if len(tried) >= 6 or statuses[-1] in (401, 403):
+                break
+
+    # On garde la PREMIÈRE erreur (celle du modèle principal), plus parlante que la dernière.
+    resources["last_llm_error"] = first_error or last_error or "groq: all models failed"
     return None
 
 

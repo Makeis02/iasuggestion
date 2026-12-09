@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import requests
 
 calls: list = []
+payloads: list = []
 mode = {"v": "ok", "content": ""}
 
 
@@ -32,6 +33,7 @@ class FakeResp:
 
 def fake_post(url, **kw):
     calls.append((url, kw.get("json", {}).get("model")))
+    payloads.append(kw.get("json", {}))
     assert url.startswith("https://api.groq.com/"), f"appel inattendu: {url}"
     v = mode["v"]
     if v == "ok":
@@ -40,14 +42,21 @@ def fake_post(url, **kw):
         return FakeResp(429, {"error": "rate"}) if len(calls) == 1 else FakeResp(200, {"choices": [{"message": {"content": "Bonjour"}}]})
     if v == "bad_key":
         return FakeResp(401, {"error": "invalid key"})
+    if v == "removed":
+        model = kw.get("json", {}).get("model")
+        if model in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+            return FakeResp(404, {"error": {"message": f"The model `{model}` does not exist"}})
+        return FakeResp(200, {"choices": [{"message": {"content": "Bonjour"}}]})
 
 
-def no_get(*a, **k):
-    raise AssertionError("appel réseau GET inattendu")
+def fake_get(url, **k):
+    if url == "https://api.groq.com/openai/v1/models":
+        return FakeResp(200, {"data": [{"id": "whisper-large-v3"}, {"id": "zzz-small"}, {"id": "newmodel-70b"}, {"id": "retired-x", "active": False}]})
+    raise AssertionError(f"appel réseau GET inattendu: {url}")
 
 
 requests.post = fake_post
-requests.get = no_get
+requests.get = fake_get
 
 import app as A
 from fastapi.testclient import TestClient
@@ -87,7 +96,16 @@ with TestClient(A.app) as c:
 
     mode["v"] = "rate_then_ok"; calls.clear()
     r = c.post("/translate", json={"text": "hello world", "target_lang": "fr"}).json()
-    check("modèle de secours", r["translated"] == "Bonjour" and [m for _, m in calls] == ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"], calls)
+    check("modèle de secours", r["translated"] == "Bonjour" and [m for _, m in calls] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"], calls)
+
+    mode["v"] = "removed"; calls.clear(); payloads.clear()
+    A._GROQ_DISCOVERY.update({"at": 0.0, "ids": []})
+    r = c.post("/translate", json={"text": "good morning", "target_lang": "fr"}).json()
+    check("modèles retirés : découverte automatique d'un modèle valide",
+          r["translated"] == "Bonjour" and r["model"] == "newmodel-70b" and [m for _, m in calls] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "newmodel-70b"], (r, calls))
+    check("gpt-oss : réflexion limitée et marge de jetons ; autre modèle : paramètre absent",
+          payloads[0].get("reasoning_effort") == "low" and payloads[0]["max_tokens"] >= 256 and "reasoning_effort" not in payloads[2], payloads)
+    A._GROQ_DISCOVERY.update({"at": 0.0, "ids": []})
 
     mode["v"] = "bad_key"; calls.clear()
     r = c.post("/translate", json={"text": "another text", "target_lang": "fr"}).json()
@@ -99,7 +117,7 @@ with TestClient(A.app) as c:
     A._PING_CACHE.update({"at": 0.0, "value": None})
     mode["v"], mode["content"] = "ok", "OK"; calls.clear()
     p = c.get("/internal/llm-ping").json()
-    check("ping ok", p["ok"] is True and p["model"] == "llama-3.3-70b-versatile" and p["cached"] is False, p)
+    check("ping ok", p["ok"] is True and p["model"] == "openai/gpt-oss-120b" and p["cached"] is False, p)
     p2 = c.get("/internal/llm-ping").json()
     check("ping mis en cache (1 seul appel)", p2["cached"] is True and len(calls) == 1)
     A._PING_CACHE.update({"at": 0.0, "value": None}); mode["v"] = "bad_key"
