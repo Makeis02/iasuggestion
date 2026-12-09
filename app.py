@@ -2516,6 +2516,10 @@ async def internal_marketing_overlay(request: Request):
         raise HTTPException(status_code=400, detail="base requise")
 
     lang = "fr"  # les visuels du site sont en français
+    try:
+        count = max(1, min(3, int(body.get("count") or 1)))
+    except Exception:
+        count = 1
     detail_in = _safe_str(highlight.get("detail")).strip()
     figures = highlight.get("figures") if isinstance(highlight.get("figures"), (dict, list)) else {}
     extra_numbers = _numbers_in_value(body.get("windowDays"))
@@ -2532,6 +2536,13 @@ async def internal_marketing_overlay(request: Request):
         "Pas d'emoji, aucun point d'exclamation, pas de majuscules criardes, aucune marque tierce, ne promets aucun gain. "
         'Réponds UNIQUEMENT en JSON valide: {"kicker":"...","sub":"...","cta":"..."}.'
     )
+    if count > 1:
+        angles = ["sobre et factuelle", "chaleureuse et simple", "directe et courte"][:count]
+        sys_prompt += (
+            f"\n\nÉcris {count} VERSIONS réellement différentes (formulations différentes, même levier, mêmes faits): "
+            + "; ".join(f"version {i + 1} {a}" for i, a in enumerate(angles))
+            + '. Réponds UNIQUEMENT en JSON valide: {"versions":[{"kicker":"...","sub":"...","cta":"..."}, ...]}.'
+        )
     if charter["voice"]:
         sys_prompt += f"\n\nVoix: {charter['voice']}" + (f" Adresse: {charter['person']}." if charter["person"] else "")
     if charter["avoid"]:
@@ -2565,17 +2576,20 @@ async def internal_marketing_overlay(request: Request):
     }
     reason = "llm_unavailable"
     result = None
+    variants: list[dict] = []
+    trace["count"] = count
+    trace["rejected"] = []
     started = monotonic()
     prompt_now = user_prompt
     for attempt in (1, 2):
         llm = None
         try:
-            llm = _chat_llm(system_prompt=sys_prompt, user_prompt=prompt_now, max_tokens=200, temperature=0.4)
+            llm = _chat_llm(system_prompt=sys_prompt, user_prompt=prompt_now, max_tokens=200 * count, temperature=0.4 if count == 1 else 0.7)
         except Exception as exc:
             trace["error"] = f"{type(exc).__name__}"
         trace["attempts"] = attempt
         trace["model"] = _safe_str((llm or {}).get("model"))
-        trace["raw"] = _safe_str((llm or {}).get("content"))[:600]
+        trace["raw"] = _safe_str((llm or {}).get("content"))[: 600 * count]
         if not llm:
             reason = "llm_unavailable"
             break
@@ -2583,17 +2597,34 @@ async def internal_marketing_overlay(request: Request):
         if not obj:
             reason = "llm_not_json"
             break
-        parts = {k: _safe_str(obj.get(k)).strip().strip('"') for k in ("kicker", "sub", "cta")}
-        problem = _overlay_problem(parts, allowed, charter, lang)
-        if problem is None:
-            trace["problem"] = None
-            result = {**parts, "source": "groq", "model": _safe_str(llm.get("model")), "reason": "validated"}
+        # plusieurs versions : {"versions":[...]} ; une seule : l'objet lui-même
+        raw_items = obj.get("versions") if isinstance(obj.get("versions"), list) else [obj]
+        first_problem = None
+        seen = {tuple(base_parts.get(k, "").lower() for k in ("kicker", "sub", "cta"))}
+        for item in raw_items[:count]:
+            if not isinstance(item, dict):
+                continue
+            parts = {k: _safe_str(item.get(k)).strip().strip('"') for k in ("kicker", "sub", "cta")}
+            problem = _overlay_problem(parts, allowed, charter, lang)
+            if problem is not None:
+                first_problem = first_problem or problem
+                trace["rejected"].append({"text": " | ".join(v for v in parts.values() if v)[:200], "problem": problem})
+                continue
+            key = tuple(parts[k].lower() for k in ("kicker", "sub", "cta"))
+            if key in seen:
+                continue
+            seen.add(key)
+            variants.append(parts)
+        if variants:
+            trace["problem"] = first_problem
+            result = {**variants[0], "source": "groq", "model": _safe_str(llm.get("model")), "reason": "validated"}
             break
-        reason = f"rejected: {problem}"
-        trace["problem"] = problem
-        prompt_now = user_prompt + f"\n\nTon texte précédent a été REJETÉ ({problem}). Réécris-le en corrigeant exactement ce point."
+        reason = f"rejected: {first_problem or 'aucune version exploitable'}"
+        trace["problem"] = first_problem or "aucune version exploitable"
+        prompt_now = user_prompt + f"\n\nTon texte précédent a été REJETÉ ({trace['problem']}). Réécris-le en corrigeant exactement ce point."
     trace["ms"] = int((monotonic() - started) * 1000)
 
     if result is None:
         result = {**base_parts, "source": "fallback", "model": "", "reason": reason}
+    result["variants"] = variants
     return {**result, "charter": charter["version"], "levers": trace["levers"], "trace": trace}

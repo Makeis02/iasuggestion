@@ -272,6 +272,41 @@ with TestClient(A.app) as c:
     mode["seq"] = []
     check("image : relance après rejet (2 appels, 2e accepté)", r["source"] == "groq" and r["trace"]["attempts"] == 2 and len(calls) == 2, r["trace"])
 
+    # --- plusieurs versions du texte de l'image ---
+    def three(items, **extra):
+        mode["v"], mode["content"], mode["seq"] = "ok", json.dumps({"versions": items}), []
+        return c.post("/internal/marketing-overlay", json={"highlight": HL, "base": BASE, "windowDays": 5, "charter": charter, "levers": lv1, "count": 3, **extra}).json()
+
+    v1 = {"kicker": "Sur 5 jours", "sub": "3 retraits confirmés sur le site.", "cta": "Rejoins-nous"}
+    v2 = {"kicker": "Cette semaine", "sub": "Trois retraits ont été confirmés.", "cta": "Viens jeter un œil"}
+    v3 = {"kicker": "En bref", "sub": "3 retraits confirmés.", "cta": "Lance une partie"}
+    payloads.clear()
+    r = three([v1, v2, v3])
+    sys_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    check("versions : 3 versions valides renvoyées", r["source"] == "groq" and [v["kicker"] for v in r["variants"]] == ["Sur 5 jours", "Cette semaine", "En bref"], r.get("variants"))
+    check("versions : la 1re sert de texte principal", r["kicker"] == "Sur 5 jours" and r["cta"] == "Rejoins-nous", r)
+    check("versions : la consigne demande des formulations différentes", "3 VERSIONS" in sys_text and '"versions"' in sys_text, sys_text[-300:])
+
+    r = three([v1, {**v2, "sub": "999 retraits confirmés."}, {**v3, "cta": "Dernière chance, compte à rebours"}])
+    check("versions : seules les versions valides sont gardées", r["source"] == "groq" and len(r["variants"]) == 1 and len(r["trace"]["rejected"]) == 2, r["trace"])
+    check("versions : les rejets sont expliqués dans le journal", any("nombre" in x["problem"] for x in r["trace"]["rejected"]) and r["trace"]["count"] == 3, r["trace"]["rejected"])
+
+    r = three([v1, v1, dict(BASE)])
+    check("versions : doublons et copie de la base écartés", len(r["variants"]) == 1, r["variants"])
+
+    r = three([{**v1, "cta": "Rejoins-nous !"}, {**v2, "cta": ""}])
+    check("versions : aucune valide -> texte de base, variants vide", r["source"] == "fallback" and r["variants"] == [] and r["kicker"] == BASE["kicker"], r)
+
+    mode["v"], mode["content"], mode["seq"] = "ok", "", [json.dumps({"versions": [{**v1, "sub": "999 retraits."}]}), json.dumps({"versions": [v1, v2]})]; calls.clear()
+    r = c.post("/internal/marketing-overlay", json={"highlight": HL, "base": BASE, "windowDays": 5, "charter": charter, "levers": lv1, "count": 2}).json()
+    mode["seq"] = []
+    check("versions : relance si aucune version valide", r["source"] == "groq" and len(r["variants"]) == 2 and r["trace"]["attempts"] == 2 and len(calls) == 2, r["trace"])
+
+    r = three([v1, v2, v3], count=9)
+    check("versions : 3 au maximum", len(r["variants"]) <= 3, r.get("variants"))
+    r = overlay(ov_ok)
+    check("versions : sans count -> une seule version, ancien format accepté", r["source"] == "groq" and len(r["variants"]) == 1 and r["variants"][0]["kicker"] == "Sur 5 jours", r)
+
     r = overlay("pas du json")
     check("image : réponse non JSON -> texte de base", r["source"] == "fallback" and r["reason"] == "llm_not_json" and r["sub"] == BASE["sub"], r)
     check("image : sans base refusé (400)", c.post("/internal/marketing-overlay", json={"highlight": HL, "base": {}}).status_code == 400)
