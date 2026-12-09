@@ -2206,6 +2206,20 @@ def _clean_hashtags(raw, limit: int = 5) -> list[str]:
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF☀-➿\U0001F000-\U0001F2FF⭐⬆✅❌]")
 
 
+def _clean_levers(raw) -> list[dict]:
+    """Leviers d'influence choisis par le site (au plus 3) : id, nom, usage honnête et ligne rouge, tout borné."""
+    out: list[dict] = []
+    for item in (raw if isinstance(raw, list) else [])[:3]:
+        if not isinstance(item, dict):
+            continue
+        name = _safe_str(item.get("name")).strip()[:60]
+        use = _safe_str(item.get("use")).strip()[:400]
+        red = _safe_str(item.get("redLine")).strip()[:400]
+        if name and use:
+            out.append({"id": _safe_str(item.get("id")).strip()[:40], "name": name, "use": use, "red_line": red})
+    return out
+
+
 def _clean_charter(raw) -> dict:
     """Charte éditoriale envoyée par le site (appwrite/shared/marketingCharter.json). Tout est borné et nettoyé :
     le service ne fait jamais confiance à la taille ou au type de ce qu'il reçoit."""
@@ -2308,6 +2322,7 @@ async def internal_marketing_caption(request: Request):
     allowed = _numbers_in(headline_in) | _numbers_in(detail_in) | _numbers_in_value(figures)
     charter = _clean_charter(body.get("charter"))
     hashtag_limit = charter["max_hashtags"] or 5
+    levers = _clean_levers(body.get("levers"))
 
     sys_prompt = (
         "Tu rédiges des publications sobres et professionnelles pour GiftPlayz, un site de récompenses "
@@ -2333,6 +2348,12 @@ async def internal_marketing_caption(request: Request):
             parts.append("Expressions INTERDITES (le texte sera rejeté): " + ", ".join(charter["banned"][:40]) + ".")
         parts.append(f"Maximum {charter['max_exclamations']} point d'exclamation, aucun emoji, au plus {hashtag_limit} hashtags.")
         sys_prompt += "\n".join(parts)
+    if levers:
+        sys_prompt += (
+            "\n\nLEVIERS D'INFLUENCE À UTILISER (1 ou 2 au maximum, de façon honnête, toujours appuyés sur un fait fourni; "
+            "la ligne rouge est la version manipulatrice, strictement interdite):\n"
+            + "\n".join(f"- {l['name']}: {l['use']} LIGNE ROUGE: {l['red_line']}" for l in levers)
+        )
     user_prompt = (
         f"Temps fort à annoncer: {headline_in}\n"
         f"Détail: {detail_in or '(aucun)'}\n"
@@ -2343,11 +2364,30 @@ async def internal_marketing_caption(request: Request):
 
     reason = "llm_unavailable"
     llm = None
+    llm_error = ""
+    started = monotonic()
     try:
         llm = _chat_llm(system_prompt=sys_prompt, user_prompt=user_prompt, max_tokens=300, temperature=0.5)
-    except Exception:
+    except Exception as exc:
         llm = None
+        llm_error = f"{type(exc).__name__}"
+    elapsed_ms = int((monotonic() - started) * 1000)
 
+    # Journal de génération : ce qui a été envoyé, ce qui est revenu, ce qui a été vérifié (lu par l'admin, jamais public).
+    trace = {
+        "charter": charter["version"],
+        "levers": [l["id"] or l["name"] for l in levers],
+        "system": sys_prompt,
+        "user": user_prompt,
+        "numbersAllowed": sorted(allowed)[:40],
+        "ms": elapsed_ms,
+        "model": _safe_str((llm or {}).get("model")),
+        "raw": _safe_str((llm or {}).get("content"))[:900],
+        "error": llm_error,
+        "problem": None,
+    }
+
+    result = None
     if llm:
         obj = _extract_first_json_object(_safe_str(llm.get("content")))
         if obj:
@@ -2360,20 +2400,20 @@ async def internal_marketing_caption(request: Request):
                 caption = caption[:max_len].rstrip()
                 problem = _caption_problem(headline, caption, hashtags, allowed, charter)
                 if problem is None:
-                    return {
+                    result = {
                         "headline": headline,
                         "caption": caption,
                         "hashtags": hashtags,
                         "source": "groq",
                         "model": _safe_str(llm.get("model")),
                         "reason": "validated",
-                        "network": network,
-                        "lang": lang,
-                        "charter": charter["version"],
                     }
-                reason = f"rejected: {problem}"
+                else:
+                    reason = f"rejected: {problem}"
+                    trace["problem"] = problem
         else:
             reason = "llm_not_json"
 
-    fb = _fallback_caption(highlight, lang, max_len)
-    return {**fb, "source": "fallback", "model": "", "reason": reason, "network": network, "lang": lang, "charter": charter["version"]}
+    if result is None:
+        result = {**_fallback_caption(highlight, lang, max_len), "source": "fallback", "model": "", "reason": reason}
+    return {**result, "network": network, "lang": lang, "charter": charter["version"], "levers": trace["levers"], "trace": trace}

@@ -182,6 +182,29 @@ with TestClient(A.app) as c:
     r = caption(good, charter={"principles": "n'importe quoi", "hardRules": {"bannedPhrases": "x", "maxExclamations": "abc"}, "voice": 42})
     check("charte mal formée ignorée sans erreur", r["source"] == "groq", r)
 
+    # --- leviers d'influence + journal de génération ---
+    lv = [
+        {"id": "preuve-sociale", "name": "Preuve sociale", "use": "Cite des totaux réels de la communauté.", "redLine": "Aucun chiffre inventé."},
+        {"id": "unite", "name": "Unité", "use": "Parle de la communauté.", "redLine": "Pas de nous contre eux."},
+    ]
+    payloads.clear()
+    r = caption(good, charter=charter, levers=lv)
+    sys_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    check("leviers : transmis au modèle avec leur ligne rouge", "LEVIERS D'INFLUENCE" in sys_text and "Preuve sociale" in sys_text and "LIGNE ROUGE: Aucun chiffre inventé." in sys_text, sys_text[-400:])
+    check("leviers : renvoyés dans la réponse", r["levers"] == ["preuve-sociale", "unite"], r.get("levers"))
+    tr = r["trace"]
+    check("trace : prompts, sortie brute, modèle, durée, nombres autorisés",
+          "CHARTE ÉDITORIALE" in tr["system"] and "Temps fort à annoncer" in tr["user"] and tr["raw"].startswith("{") and tr["model"] and isinstance(tr["ms"], int) and "200" in tr["numbersAllowed"] and tr["problem"] is None, tr)
+
+    r = caption(json.dumps({"headline": "200 € retirés", "caption": "Tout le monde joue, 3 retraits.", "hashtags": []}), charter=charter, levers=lv)
+    check("trace : le rejet est expliqué (faux « tout le monde »)", r["source"] == "fallback" and "tout le monde" in (r["trace"]["problem"] or "") and r["trace"]["raw"], r["trace"])
+
+    r = caption(good, charter=charter, levers=[{"id": "x"}, "n'importe quoi", {"name": "A", "use": "u" * 900}, {"name": "B", "use": "b"}, {"name": "C", "use": "c"}])
+    check("leviers mal formés ou trop nombreux : nettoyés (3 au plus)", r["source"] == "groq" and len(r["levers"]) <= 3, r.get("levers"))
+
+    r = caption(good)
+    check("sans leviers ni charte : fonctionne comme avant", r["source"] == "groq" and r["levers"] == [], r)
+
     mode["v"] = "ok"
     bad = c.post("/internal/marketing-caption", json={"highlight": {}})
     check("highlight vide refusé (400)", bad.status_code == 400)
