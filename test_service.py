@@ -231,12 +231,12 @@ with TestClient(A.app) as c:
     mode["seq"] = []
     check("relance : 2 rejets -> texte de secours, jamais plus de 2 appels", r["source"] == "fallback" and len(calls) == 2, (r["reason"], len(calls)))
     payloads.clear()
-    r = caption(good, charter=charter, overlay={"kicker": "Ces 5 derniers jours", "sub": "3 retraits confirmés.", "cta": "Rejoins la communauté"})
+    r = caption(good, charter=charter, overlay={"kicker": "Ces 5 derniers jours", "sub": "3 retraits confirmés.", "cta": "Découvre comment retirer"})
     sys_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
-    check("cohérence : la légende reçoit le texte déjà posé sur l'image", "TEXTE DÉJÀ POSÉ SUR L'IMAGE" in sys_text and "Rejoins la communauté" in sys_text and r["trace"]["imageText"], r["trace"].get("imageText"))
+    check("cohérence : la légende reçoit le texte déjà posé sur l'image", "TEXTE DÉJÀ POSÉ SUR L'IMAGE" in sys_text and "Découvre comment retirer" in sys_text and r["trace"]["imageText"], r["trace"].get("imageText"))
 
     # --- texte de l'image (surtitre, phrase d'appui, phrase d'appel) ---
-    BASE = {"kicker": "Ces 5 derniers jours", "sub": "3 retraits confirmés.", "cta": "Rejoins la communauté"}
+    BASE = {"kicker": "Ces 5 derniers jours", "sub": "3 retraits confirmés.", "cta": "Découvre comment retirer"}
     lv1 = [lv[0]]
 
     def overlay(content, base=BASE, hl=HL, **extra):
@@ -249,7 +249,7 @@ with TestClient(A.app) as c:
     sys_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
     user_text = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "user"), "")
     check("image : texte reformulé accepté", r["source"] == "groq" and r["kicker"] == "Sur 5 jours" and r["cta"] == "Rejoins-nous" and r["reason"] == "validated", r)
-    check("image : base sûre, levier et ligne rouge transmis au modèle", "BASE SÛRE" in user_text and "Rejoins la communauté" in user_text and "LIGNE ROUGE: Aucun chiffre inventé." in sys_text, sys_text[-300:])
+    check("image : base sûre, levier et ligne rouge transmis au modèle", "BASE SÛRE" in user_text and "Découvre comment retirer" in user_text and "LIGNE ROUGE: Aucun chiffre inventé." in sys_text, sys_text[-300:])
     check("image : journal (prompts, sortie brute, essais)", r["trace"]["attempts"] == 1 and r["trace"]["raw"].startswith("{") and "5" in r["trace"]["numbersAllowed"], r["trace"])
 
     bad_cases = {
@@ -278,7 +278,7 @@ with TestClient(A.app) as c:
         return c.post("/internal/marketing-overlay", json={"highlight": HL, "base": BASE, "windowDays": 5, "charter": charter, "levers": lv1, "count": 3, **extra}).json()
 
     v1 = {"kicker": "Sur 5 jours", "sub": "3 retraits confirmés sur le site.", "cta": "Rejoins-nous"}
-    v2 = {"kicker": "Cette semaine", "sub": "Trois retraits ont été confirmés.", "cta": "Viens jeter un œil"}
+    v2 = {"kicker": "Cette semaine", "sub": "Trois retraits ont été confirmés.", "cta": "Vois les retraits confirmés"}
     v3 = {"kicker": "En bref", "sub": "3 retraits confirmés.", "cta": "Lance une partie"}
     payloads.clear()
     r = three([v1, v2, v3])
@@ -288,7 +288,7 @@ with TestClient(A.app) as c:
     check("versions : la consigne demande des formulations différentes", "3 VERSIONS" in sys_text and '"versions"' in sys_text, sys_text[-300:])
 
     r = three([v1, {**v2, "sub": "999 retraits confirmés."}, {**v3, "cta": "Dernière chance, compte à rebours"}])
-    check("versions : seules les versions valides sont gardées", r["source"] == "groq" and len(r["variants"]) == 1 and len(r["trace"]["rejected"]) == 2, r["trace"])
+    check("versions : seules les versions valides sont gardées", r["source"] == "groq" and len(r["variants"]) == 1 and len(r["trace"]["rejected"]) >= 2 and r["trace"]["attempts"] == 2, r["trace"])
     check("versions : les rejets sont expliqués dans le journal", any("nombre" in x["problem"] for x in r["trace"]["rejected"]) and r["trace"]["count"] == 3, r["trace"]["rejected"])
 
     r = three([v1, v1, dict(BASE)])
@@ -306,6 +306,62 @@ with TestClient(A.app) as c:
     check("versions : 3 au maximum", len(r["variants"]) <= 3, r.get("variants"))
     r = overlay(ov_ok)
     check("versions : sans count -> une seule version, ancien format accepté", r["source"] == "groq" and len(r["variants"]) == 1 and r["variants"][0]["kicker"] == "Sur 5 jours", r)
+
+    # --- les versions doivent vraiment différer (base, entre elles), nombres bien écrits ---
+    echo_cinq = {"kicker": "Ces cinq derniers jours", "sub": "3 retraits confirmés.", "cta": "Découvre comment retirer"}
+    r = overlay(json.dumps(echo_cinq))
+    check("diversité : « cinq » à la place de « 5 » n'est pas une nouvelle version", r["source"] == "fallback" and "trop proche" in r["reason"], r["reason"])
+    r = three([v1, {"kicker": "Sur 5 jours", "sub": "Trois retraits confirmés sur le site.", "cta": "Rejoins-nous aussi"}, v3])
+    check("diversité : deux versions presque identiques -> la 2e est jetée", len(r["variants"]) == 2 and any("trop proche d'une autre" in x["problem"] for x in r["trace"]["rejected"]), r["trace"]["rejected"])
+    r = three([v1, v2, v3])
+    kickers = {v["kicker"] for v in r["variants"]}
+    ctas = {v["cta"] for v in r["variants"]}
+    check("diversité : 3 versions = 3 surtitres et 3 phrases d'appel différents", len(kickers) == 3 and len(ctas) == 3, r["variants"])
+    mode["v"], mode["content"], mode["seq"] = "ok", "", [json.dumps({"versions": [v1, dict(BASE), {**v1, "cta": "Rejoins-nous donc"}]}), json.dumps({"versions": [v1, v2, v3]})]; calls.clear()
+    r = c.post("/internal/marketing-overlay", json={"highlight": HL, "base": BASE, "windowDays": 5, "charter": charter, "levers": lv1, "count": 3}).json()
+    mode["seq"] = []
+    check("diversité : s'il manque des versions, une relance les complète (3 au final)", len(r["variants"]) == 3 and r["trace"]["attempts"] == 2 and len(calls) == 2, (len(r["variants"]), r["trace"]["attempts"]))
+    big = {"kicker": "Sur la semaine", "sub": "6700 points distribués.", "cta": "Vois les retraits confirmés"}
+    hl_big = {"headline": "6 700 points distribués", "detail": "", "figures": {"points": 6700}}
+    r = overlay(json.dumps(big), hl=hl_big, base={"kicker": "Ces 5 derniers jours", "sub": "6 700 points distribués.", "cta": "Découvre comment retirer"})
+    check("nombres : 6700 est remis en « 6 700 »", r["source"] == "groq" and "6 700 points" in r["sub"], r)
+    year = {"kicker": "Sur la semaine", "sub": "Dispo depuis 2026.", "cta": "Vois les retraits confirmés"}
+    r = overlay(json.dumps(year), hl={"headline": "Nouveau", "detail": "En ligne en 2026", "figures": {}})
+    check("nombres : une année n'est pas coupée", r["source"] == "groq" and "2026" in r["sub"], r)
+    payloads.clear(); overlay(ov_ok)
+    sys_text2 = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    check("prompt : écrire AUTREMENT que la base, nombres en chiffres", "AUTREMENT" in sys_text2 and "en chiffres" in sys_text2 and "reformule-la" not in sys_text2, sys_text2[:600])
+
+    # --- fiche de rédaction : le texte doit dire quoi faire, pas seulement rapporter ---
+    BRIEF = {"message": "De nouveaux joueurs ont rejoint GiftPlayz : le lecteur peut faire pareil, gratuitement.", "cta": "Rejoins-les gratuitement", "avoid": "Ne compare pas à la période précédente si le nombre n'est pas en hausse."}
+    payloads.clear()
+    r = overlay(ov_ok, brief=BRIEF)
+    sys_text3 = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    check("fiche : message, action attendue et « à éviter » transmis au modèle", "FICHE DE RÉDACTION" in sys_text3 and "Rejoins-les gratuitement" in sys_text3 and "période précédente" in sys_text3, sys_text3[-500:])
+    check("fiche : le modèle sait qu'il écrit le texte du bouton et ce que ça change pour le lecteur", "texte du BOUTON" in sys_text3 and "CE QUE ÇA CHANGE POUR LE LECTEUR" in sys_text3 and "QUOI FAIRE" in sys_text3, sys_text3[:900])
+    payloads.clear()
+    overlay(ov_ok)
+    sys_text4 = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    check("fiche : sans fiche, aucun bloc ajouté (ancien format accepté)", "FICHE DE RÉDACTION" not in sys_text4)
+    for label, cta in {
+        "« Clique ici »": "Clique ici",
+        "« En savoir plus »": "En savoir plus",
+        "« Rejoins la communauté »": "Rejoins la communauté",
+        "« Viens jeter un œil »": "Viens jeter un œil",
+        "un seul mot": "Joue",
+        "répète le surtitre": "Sur 5 jours",
+        "plus long que le bouton (34)": "Découvre comment retirer ton argent tout de suite",
+    }.items():
+        r = overlay(json.dumps({"kicker": "Sur 5 jours", "sub": "3 retraits confirmés sur le site.", "cta": cta}))
+        check(f"phrase d'appel : {label} est rejetée -> texte de base conservé", r["source"] == "fallback" and r["cta"] == BASE["cta"] and r["reason"].startswith("rejected"), (r["reason"], r.get("trace", {}).get("problem")))
+    r = overlay(json.dumps({"kicker": "Sur 5 jours", "sub": "3 retraits confirmés sur le site.", "cta": "Lance la roue du jour"}))
+    check("phrase d'appel : une action précise (verbe + objet) est acceptée", r["source"] == "groq" and r["cta"] == "Lance la roue du jour", r)
+    r = overlay(json.dumps({"kicker": "Sur 5 jours", "sub": "x" * 97, "cta": "Lance la roue du jour"}))
+    check("phrase d'appui : plus de 96 caractères rejetée (elle doit tenir sur 2 lignes)", r["source"] == "fallback", r["reason"])
+    payloads.clear()
+    caption(good, charter=charter, brief=BRIEF)
+    cap_sys = next((m["content"] for m in payloads[-1]["messages"] if m["role"] == "system"), "")
+    check("légende : reçoit la fiche et doit finir sur l'action du bouton", "FICHE DE RÉDACTION" in cap_sys and "se terminer sur une invitation" in cap_sys, cap_sys[-600:])
 
     r = overlay("pas du json")
     check("image : réponse non JSON -> texte de base", r["source"] == "fallback" and r["reason"] == "llm_not_json" and r["sub"] == BASE["sub"], r)
